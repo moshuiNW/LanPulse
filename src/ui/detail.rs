@@ -16,19 +16,19 @@ pub fn render_detail_drawer(
     let Some(selected_ip) = app.selected_host else {
         return (None, None);
     };
-    let Some(host) = app.hosts.get(&selected_ip).cloned() else {
+    let ssh_cmd = app.config.ssh_cmd_template.clone();
+    let mut close_drawer = false;
+
+    let Some(host) = app.hosts.get(&selected_ip) else {
         app.selected_host = None;
         return (None, None);
     };
 
-    let ssh_cmd = app.config.ssh_cmd_template.clone();
-    let mut close_drawer = false;
-
     egui::SidePanel::right("host_detail_drawer")
         .resizable(true)
-        .default_width(360.0)
-        .min_width(300.0)
-        .max_width(520.0)
+        .default_width(368.0)
+        .min_width(305.0)
+        .max_width(540.0)
         .frame(
             egui::Frame::none()
                 .fill(palette.card_bg)
@@ -47,6 +47,9 @@ pub fn render_detail_drawer(
                 );
                 if host.is_gateway {
                     badge(ui, "GW", palette.accent_amber);
+                }
+                if host.is_stealth {
+                    badge(ui, "禁Ping", palette.text_secondary);
                 }
                 if host.mac_changed_from.is_some() {
                     badge(ui, "⚠ MAC变更", palette.accent_red);
@@ -73,9 +76,11 @@ pub fn render_detail_drawer(
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("深度扫 Top100").color(Color32::WHITE).strong())
-                            .fill(palette.accent)
-                            .rounding(Rounding::same(6.0)),
+                        egui::Button::new(
+                            RichText::new("深度扫 Top100").color(Color32::WHITE).strong(),
+                        )
+                        .fill(palette.accent)
+                        .rounding(Rounding::same(6.0)),
                     )
                     .clicked()
                 {
@@ -105,7 +110,10 @@ pub fn render_detail_drawer(
                 if let Some(old_mac) = &host.mac_changed_from {
                     egui::Frame::none()
                         .fill(palette.accent_red.linear_multiply(0.14))
-                        .stroke(Stroke::new(1.0_f32, palette.accent_red.linear_multiply(0.5)))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            palette.accent_red.linear_multiply(0.5),
+                        ))
                         .rounding(Rounding::same(7.0))
                         .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                         .show(ui, |ui| {
@@ -116,19 +124,78 @@ pub fn render_detail_drawer(
                                     .size(12.5),
                             );
                             ui.label(
-                                RichText::new(format!("原 MAC: {} → 现 MAC: {}", old_mac, host.mac))
-                                    .monospace()
-                                    .size(12.0)
-                                    .color(palette.text_primary),
+                                RichText::new(format!(
+                                    "原 MAC: {} → 现 MAC: {}",
+                                    old_mac, host.mac
+                                ))
+                                .monospace()
+                                .size(12.0)
+                                .color(palette.text_primary),
                             );
+                        });
+                }
+
+                // Read-only Security Hygiene Alert Card
+                if !host.hygiene_flags.is_empty() {
+                    egui::Frame::none()
+                        .fill(palette.accent_amber.linear_multiply(0.14))
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            palette.accent_amber.linear_multiply(0.5),
+                        ))
+                        .rounding(Rounding::same(7.0))
+                        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("⚠ 安全卫生提示（纯只读合规检查）")
+                                    .color(palette.accent_amber)
+                                    .strong()
+                                    .size(12.5),
+                            );
+                            for flag in &host.hygiene_flags {
+                                ui.label(
+                                    RichText::new(format!("• {}", flag))
+                                        .size(12.0)
+                                        .color(palette.text_primary),
+                                );
+                            }
                         });
                 }
 
                 // Identity section
                 section_title(ui, "网络与硬件身份", palette);
-                kv_row(ui, "MAC 地址", if host.mac.is_empty() { "-" } else { &host.mac }, palette, true);
-                kv_row(ui, "厂商 (OUI)", if host.vendor.is_empty() { "-" } else { &host.vendor }, palette, false);
-                kv_row(ui, "发现方式", if host.discovered_via.is_empty() { "-" } else { &host.discovered_via }, palette, false);
+                if !host.device_role.is_empty() {
+                    kv_row(ui, "设备角色", &host.device_role, palette, false);
+                }
+                kv_row(
+                    ui,
+                    "MAC 地址",
+                    if host.mac.is_empty() { "-" } else { &host.mac },
+                    palette,
+                    true,
+                );
+                kv_row(
+                    ui,
+                    "厂商 (OUI)",
+                    if host.vendor.is_empty() {
+                        "-"
+                    } else {
+                        &host.vendor
+                    },
+                    palette,
+                    false,
+                );
+                kv_row(
+                    ui,
+                    "发现方式",
+                    if host.discovered_via.is_empty() {
+                        "-"
+                    } else {
+                        &host.discovered_via
+                    },
+                    palette,
+                    false,
+                );
                 if let Some(ttl) = host.ttl {
                     kv_row(ui, "ICMP TTL", &ttl.to_string(), palette, true);
                 }
@@ -147,7 +214,11 @@ pub fn render_detail_drawer(
                 kv_row(
                     ui,
                     "识别系统",
-                    if host.os_name.is_empty() { "-" } else { &host.os_name },
+                    if host.os_name.is_empty() {
+                        "-"
+                    } else {
+                        &host.os_name
+                    },
                     palette,
                     false,
                 );
@@ -160,7 +231,8 @@ pub fn render_detail_drawer(
                 }
 
                 // Protocol Banners & Discovery
-                let has_proto = !host.ssh_banner.is_empty()
+                let has_proto = !host.web_fingerprint.is_empty()
+                    || !host.ssh_banner.is_empty()
                     || !host.http_server.is_empty()
                     || !host.http_title.is_empty()
                     || !host.tls_subject.is_empty()
@@ -170,6 +242,9 @@ pub fn render_detail_drawer(
                     || !host.services.is_empty();
                 if has_proto {
                     section_title(ui, "协议指纹与服务详情", palette);
+                    if !host.web_fingerprint.is_empty() {
+                        kv_row(ui, "Web 指纹", &host.web_fingerprint, palette, false);
+                    }
                     if !host.ssh_banner.is_empty() {
                         kv_row(ui, "SSH Banner", &host.ssh_banner, palette, true);
                     }
@@ -228,7 +303,10 @@ pub fn render_detail_drawer(
                                             .color(palette.accent),
                                     )
                                     .fill(palette.accent.linear_multiply(0.14))
-                                    .stroke(Stroke::new(1.0_f32, palette.accent.linear_multiply(0.35)))
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        palette.accent.linear_multiply(0.35),
+                                    ))
                                     .rounding(Rounding::same(5.0)),
                                 )
                                 .on_hover_text(port_tooltip(port));
@@ -274,7 +352,10 @@ fn kv_row(ui: &mut egui::Ui, key: &str, val: &str, palette: ThemePalette, mono: 
             ),
         );
         let rt = if mono {
-            RichText::new(val).monospace().size(12.5).color(palette.text_primary)
+            RichText::new(val)
+                .monospace()
+                .size(12.5)
+                .color(palette.text_primary)
         } else {
             RichText::new(val).size(12.5).color(palette.text_primary)
         };
@@ -294,7 +375,8 @@ fn badge(ui: &mut egui::Ui, label: &str, color: Color32) {
 }
 
 fn draw_rtt_sparkline(ui: &mut egui::Ui, samples: &[u32], palette: ThemePalette) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), egui::Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect(
         rect,
@@ -321,7 +403,10 @@ fn draw_rtt_sparkline(ui: &mut egui::Ui, samples: &[u32], palette: ThemePalette)
                 Pos2::new(x, y)
             })
             .collect();
-        painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0_f32, palette.accent_green)));
+        painter.add(egui::Shape::line(
+            pts.clone(),
+            Stroke::new(2.0_f32, palette.accent_green),
+        ));
         if let Some(&last) = pts.last() {
             painter.circle_filled(last, 3.0, palette.accent);
         }

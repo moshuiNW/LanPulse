@@ -23,7 +23,7 @@ fn main() {
     // 2. Generate Windows Per-Monitor V2 DPI-aware application manifest
     let manifest = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="1.2.0.0" processorArchitecture="*" name="LanPulse" type="win32"/>
+  <assemblyIdentity version="2.0.0.0" processorArchitecture="*" name="LanPulse" type="win32"/>
   <description>LanPulse — Modern LAN IP Scanner</description>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
@@ -48,8 +48,8 @@ fn main() {
 1 24 "{manifest}"
 
 1 VERSIONINFO
-FILEVERSION 1,2,0,0
-PRODUCTVERSION 1,2,0,0
+FILEVERSION 2,0,0,0
+PRODUCTVERSION 2,0,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -62,12 +62,12 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "LanPulse Project"
       VALUE "FileDescription", "LanPulse - Modern Single-File LAN IP Scanner"
-      VALUE "FileVersion", "1.2.0.0"
+      VALUE "FileVersion", "2.0.0.0"
       VALUE "InternalName", "LanPulse"
       VALUE "LegalCopyright", "Copyright (C) 2026 LanPulse Contributors"
       VALUE "OriginalFilename", "LanPulse.exe"
       VALUE "ProductName", "LanPulse"
-      VALUE "ProductVersion", "1.2.0.0"
+      VALUE "ProductVersion", "2.0.0.0"
     END
   END
   BLOCK "VarFileInfo"

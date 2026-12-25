@@ -1,13 +1,30 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Default)]
 pub struct MulticastDiscovery {
     pub hostnames: HashMap<Ipv4Addr, String>,
     pub upnp_info: HashMap<Ipv4Addr, String>,
     pub services: HashMap<Ipv4Addr, Vec<String>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MulticastHit {
+    pub ip: Ipv4Addr,
+    pub hostname: Option<String>,
+    pub upnp_info: Option<String>,
+    pub services: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TlsCertInfo {
+    pub subject: String,
+    pub is_self_signed: bool,
+    pub expired: bool,
+    pub expires_soon: bool,
 }
 
 /// Decodes raw HTTP response bytes with UTF-8 / Windows GBK (CP936) fallback and panic-free header slicing.
@@ -29,7 +46,6 @@ pub fn extract_http_info_bytes(raw: &[u8]) -> (Option<String>, Option<String>) {
         if trimmed.is_empty() {
             break;
         }
-        // Safe byte-slice check (fixes UTF-8 char-boundary panic on malformed non-ASCII headers)
         if trimmed
             .get(..7)
             .is_some_and(|b| b.eq_ignore_ascii_case(b"server:"))
@@ -51,7 +67,6 @@ pub fn extract_http_info_bytes(raw: &[u8]) -> (Option<String>, Option<String>) {
         }
     }
 
-    // Check HTML meta charset if header didn't specify GBK
     if !is_gbk {
         let probe_len = body_bytes.len().min(1024);
         let probe = String::from_utf8_lossy(&body_bytes[..probe_len]).to_ascii_lowercase();
@@ -73,7 +88,6 @@ pub fn extract_http_info_bytes(raw: &[u8]) -> (Option<String>, Option<String>) {
     (server, title)
 }
 
-/// Convenience wrapper for string inputs (used in unit tests).
 #[allow(dead_code)]
 pub fn extract_http_info(response: &str) -> (Option<String>, Option<String>) {
     extract_http_info_bytes(response.as_bytes())
@@ -98,8 +112,7 @@ fn trim_ascii_bytes(mut s: &[u8]) -> &[u8] {
 }
 
 #[cfg(windows)]
-fn decode_gbk_or_lossy(bytes: &[u8]) -> String {
-    // Use Win32 MultiByteToWideChar with Code Page 936 (GBK) — zero extra crate overhead!
+pub fn decode_gbk_or_lossy(bytes: &[u8]) -> String {
     #[link(name = "kernel32")]
     extern "system" {
         fn MultiByteToWideChar(
@@ -115,7 +128,6 @@ fn decode_gbk_or_lossy(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
-    // If valid UTF-8, prefer UTF-8 directly
     if let Ok(valid) = std::str::from_utf8(bytes) {
         return valid.to_string();
     }
@@ -147,7 +159,7 @@ fn decode_gbk_or_lossy(bytes: &[u8]) -> String {
 }
 
 #[cfg(not(windows))]
-fn decode_gbk_or_lossy(bytes: &[u8]) -> String {
+pub fn decode_gbk_or_lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
@@ -181,6 +193,8 @@ fn extract_html_title(html: &str) -> Option<String> {
     }
 }
 
+/// Reads HTTP Server header and HTML `<title>` with a strict total wall-clock deadline
+/// so slow-drip servers can never stall a worker thread.
 pub fn read_http_info_from_stream(
     stream: &mut TcpStream,
     ip: Ipv4Addr,
@@ -192,7 +206,7 @@ pub fn read_http_info_from_stream(
         return (None, None);
     }
     let req = format!(
-        "GET / HTTP/1.0\r\nHost: {}\r\nUser-Agent: LanPulse/1.2\r\nConnection: close\r\n\r\n",
+        "GET / HTTP/1.0\r\nHost: {}\r\nUser-Agent: LanPulse/2.0\r\nConnection: close\r\n\r\n",
         ip
     );
     if stream.write_all(req.as_bytes()).is_err() {
@@ -200,10 +214,25 @@ pub fn read_http_info_from_stream(
     }
     let mut buf = [0u8; 6144];
     let mut total = 0usize;
+    let deadline = Instant::now() + timeout;
     while total < buf.len() {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remain));
         match stream.read(&mut buf[total..]) {
             Ok(0) => break,
-            Ok(n) => total += n,
+            Ok(n) => {
+                total += n;
+                // Early exit once </title> is already captured
+                if buf[..total]
+                    .windows(8)
+                    .any(|w| w.eq_ignore_ascii_case(b"</title>"))
+                {
+                    break;
+                }
+            }
             Err(_) => break,
         }
     }
@@ -211,6 +240,69 @@ pub fn read_http_info_from_stream(
         return (None, None);
     }
     extract_http_info_bytes(&buf[..total])
+}
+
+/// Lightweight built-in LAN Web/Service fingerprint matcher (zero external dependencies).
+pub fn match_web_fingerprint(
+    http_server: Option<&str>,
+    http_title: Option<&str>,
+    tls_subject: Option<&str>,
+    upnp_info: Option<&str>,
+    snmp_info: Option<&str>,
+) -> Option<&'static str> {
+    let combined = format!(
+        "{} {} {} {} {}",
+        http_server.unwrap_or(""),
+        http_title.unwrap_or(""),
+        tls_subject.unwrap_or(""),
+        upnp_info.unwrap_or(""),
+        snmp_info.unwrap_or(""),
+    )
+    .to_ascii_lowercase();
+    if combined.trim().is_empty() {
+        return None;
+    }
+
+    const RULES: &[(&[&str], &str)] = &[
+        (&["immortalwrt"], "ImmortalWrt"),
+        (&["openwrt", "luci", "uhttpd"], "OpenWrt / LuCI"),
+        (&["ikuai", "爱快"], "iKuai 爱快路由"),
+        (&["synology", "diskstation", "dsm"], "Synology DSM NAS"),
+        (&["qnap", "qts", "quts"], "QNAP NAS"),
+        (&["truenas", "freenas"], "TrueNAS"),
+        (&["unraid"], "Unraid NAS"),
+        (&["fnos", "飞牛"], "飞牛 fnOS NAS"),
+        (&["proxmox", "pve"], "Proxmox VE"),
+        (&["esxi", "vmware"], "VMware ESXi"),
+        (&["mikrotik", "routeros"], "MikroTik RouterOS"),
+        (&["unifi", "ubnt", "ubiquiti"], "Ubiquiti UniFi"),
+        (&["opnsense"], "OPNsense 防火墙"),
+        (&["pfsense"], "pfSense 防火墙"),
+        (&["hikvision", "dnvrs", "app-webs"], "海康威视摄像头/NVR"),
+        (&["dahua", "大华"], "大华安防设备"),
+        (&["onvif"], "ONVIF 摄像头"),
+        (&["asuswrt", "rt-ax", "rt-ac"], "ASUS 华硕路由"),
+        (&["tp-link", "tplink", "tl-"], "TP-Link 路由/交换机"),
+        (&["home assistant"], "Home Assistant"),
+        (&["adguard home"], "AdGuard Home"),
+        (&["pi-hole", "pihole"], "Pi-hole DNS"),
+        (&["portainer"], "Portainer Docker UI"),
+        (&["grafana"], "Grafana 监控"),
+        (&["jellyfin"], "Jellyfin 媒体服"),
+        (&["plex"], "Plex 媒体服"),
+        (&["gitea"], "Gitea Git"),
+        (&["gitlab"], "GitLab"),
+        (&["cockpit"], "Linux Cockpit"),
+        (&["microsoft-iis"], "Windows IIS"),
+        (&["cups", "laserjet", "epson", "brother", "hp officejet"], "网络打印机 WebUI"),
+    ];
+
+    for (keywords, label) in RULES {
+        if keywords.iter().any(|kw| combined.contains(kw)) {
+            return Some(label);
+        }
+    }
+    None
 }
 
 /// Reads a single-line service banner (SSH / FTP / SMTP / RTSP).
@@ -253,7 +345,6 @@ pub fn read_service_banner(
         }
         554 => {
             if line.starts_with("RTSP/") {
-                // Also try to grab Server header from RTSP response
                 for l in text.lines() {
                     let lt = l.trim();
                     if lt
@@ -263,7 +354,10 @@ pub fn read_service_banner(
                     {
                         let val = lt[7..].trim();
                         if !val.is_empty() {
-                            return Some(format!("RTSP ({})", val.chars().take(60).collect::<String>()));
+                            return Some(format!(
+                                "RTSP ({})",
+                                val.chars().take(60).collect::<String>()
+                            ));
                         }
                     }
                 }
@@ -276,75 +370,71 @@ pub fn read_service_banner(
     }
 }
 
-/// Probes HTTPS (443/8443) with a minimal TLS 1.2 ClientHello and extracts the server X.509
-/// certificate Subject CN / O / SAN without requiring OpenSSL or rustls.
-pub fn probe_tls_cert_subject(
+/// Probes HTTPS (443/8443) with a minimal TLS 1.2 ClientHello (sending real SNI hostname when known)
+/// and extracts X.509 Subject CN/O, self-signed status, and certificate expiration flags.
+pub fn probe_tls_cert_info(
     stream: &mut TcpStream,
+    sni_host: Option<&str>,
     ip: Ipv4Addr,
     timeout: Duration,
-) -> Option<String> {
+) -> Option<TlsCertInfo> {
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream.set_write_timeout(Some(timeout)).ok()?;
 
-    let hello = build_tls_client_hello(&ip.to_string());
+    let sni = sni_host
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && h.parse::<Ipv4Addr>().is_err())
+        .unwrap_or("");
+    let _ = ip;
+    let hello = build_tls_client_hello(sni);
     stream.write_all(&hello).ok()?;
 
     let mut raw = Vec::with_capacity(8192);
     let mut chunk = [0u8; 2048];
     let deadline = Instant::now() + timeout;
-    while raw.len() < 16384 && Instant::now() < deadline {
+    while raw.len() < 16384 {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remain));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&chunk[..n]);
-                if let Some(info) = parse_tls_server_cert_info(&raw) {
+                if let Some(info) = parse_tls_server_cert_details(&raw) {
                     return Some(info);
                 }
             }
             Err(_) => break,
         }
     }
-    parse_tls_server_cert_info(&raw)
+    parse_tls_server_cert_details(&raw)
 }
 
 fn build_tls_client_hello(sni: &str) -> Vec<u8> {
     let mut body = Vec::with_capacity(128);
-    // Client version: TLS 1.2 (0x0303)
     body.extend_from_slice(&[0x03, 0x03]);
-    // 32-byte random
-    body.extend_from_slice(&[0x4C, 0x50, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+    body.extend_from_slice(&[0x4C, 0x50, 0x02, 0x00, 0x03, 0x04, 0x05, 0x06]);
     body.extend_from_slice(&[0x11; 24]);
-    // Session ID length = 0
     body.push(0x00);
-    // Cipher suites (broad compatibility for embedded/enterprise devices)
     let ciphers: &[u16] = &[
-        0xC02F, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
-        0xC030, // TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
-        0xC02B, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
-        0xCCA8, // TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
-        0x009C, // TLS_RSA_WITH_AES_128_GCM_SHA256
-        0x002F, // TLS_RSA_WITH_AES_128_CBC_SHA
-        0x0035, // TLS_RSA_WITH_AES_256_CBC_SHA
+        0xC02F, 0xC030, 0xC02B, 0xCCA8, 0x009C, 0x002F, 0x0035,
     ];
     body.extend_from_slice(&((ciphers.len() * 2) as u16).to_be_bytes());
     for &c in ciphers {
         body.extend_from_slice(&c.to_be_bytes());
     }
-    // Compression methods: null only
     body.extend_from_slice(&[0x01, 0x00]);
 
-    // Extensions: supported_groups + ec_point_formats + signature_algorithms (+ SNI if non-IP)
     let mut exts = Vec::new();
-    // supported_groups (0x000a): x25519, secp256r1, secp384r1
     exts.extend_from_slice(&[0x00, 0x0A, 0x00, 0x08, 0x00, 0x06, 0x00, 0x1D, 0x00, 0x17, 0x00, 0x18]);
-    // ec_point_formats (0x000b): uncompressed
     exts.extend_from_slice(&[0x00, 0x0B, 0x00, 0x02, 0x01, 0x00]);
-    // signature_algorithms (0x000d)
     exts.extend_from_slice(&[
         0x00, 0x0D, 0x00, 0x0C, 0x00, 0x0A, 0x04, 0x03, 0x04, 0x01, 0x05, 0x01, 0x02, 0x01, 0x08,
         0x04,
     ]);
-    if !sni.is_empty() && sni.parse::<Ipv4Addr>().is_err() {
+    if !sni.is_empty() && sni.parse::<Ipv4Addr>().is_err() && sni.len() <= 253 {
         let name = sni.as_bytes();
         let list_len = (name.len() + 3) as u16;
         let ext_len = list_len + 2;
@@ -359,7 +449,6 @@ fn build_tls_client_hello(sni: &str) -> Vec<u8> {
     body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
     body.extend_from_slice(&exts);
 
-    // Handshake header: type=1 (ClientHello), 24-bit length
     let hs_len = body.len();
     let mut hs = Vec::with_capacity(hs_len + 4);
     hs.push(0x01);
@@ -368,7 +457,6 @@ fn build_tls_client_hello(sni: &str) -> Vec<u8> {
     hs.push((hs_len & 0xFF) as u8);
     hs.extend_from_slice(&body);
 
-    // TLS Record header: content_type=22 (Handshake), version=TLS 1.0 (0x0301)
     let mut rec = Vec::with_capacity(hs.len() + 5);
     rec.push(0x16);
     rec.extend_from_slice(&[0x03, 0x01]);
@@ -377,9 +465,8 @@ fn build_tls_client_hello(sni: &str) -> Vec<u8> {
     rec
 }
 
-/// Extracts the leaf X.509 certificate from TLS Handshake records and parses CN / O.
-pub fn parse_tls_server_cert_info(raw: &[u8]) -> Option<String> {
-    // Reassemble handshake payloads from TLS record layer
+/// Extracts the leaf X.509 certificate from TLS Handshake records and parses Subject, self-signed & expiry.
+pub fn parse_tls_server_cert_details(raw: &[u8]) -> Option<TlsCertInfo> {
     let mut hs_buf = Vec::new();
     let mut pos = 0usize;
     while pos + 5 <= raw.len() {
@@ -387,7 +474,6 @@ pub fn parse_tls_server_cert_info(raw: &[u8]) -> Option<String> {
         let rec_len = u16::from_be_bytes([raw[pos + 3], raw[pos + 4]]) as usize;
         pos += 5;
         if pos + rec_len > raw.len() {
-            // Partial record: still inspect what we have if handshake
             if content_type == 0x16 {
                 hs_buf.extend_from_slice(&raw[pos..]);
             }
@@ -399,7 +485,6 @@ pub fn parse_tls_server_cert_info(raw: &[u8]) -> Option<String> {
         pos += rec_len;
     }
 
-    // Walk handshake messages to find Certificate (type 11 = 0x0B)
     let mut hpos = 0usize;
     while hpos + 4 <= hs_buf.len() {
         let msg_type = hs_buf[hpos];
@@ -419,7 +504,7 @@ pub fn parse_tls_server_cert_info(raw: &[u8]) -> Option<String> {
                 return None;
             }
             let der = &hs_buf[cert_start..cert_start + cert_len];
-            return extract_x509_subject_cn_org(der);
+            return extract_x509_details(der);
         }
         if hpos + msg_len > hs_buf.len() {
             break;
@@ -429,29 +514,36 @@ pub fn parse_tls_server_cert_info(raw: &[u8]) -> Option<String> {
     None
 }
 
-/// Lightweight ASN.1 DER scanner extracting CN (OID 2.5.4.3) and O (OID 2.5.4.10) from Subject.
-/// Takes the LAST occurrence of CN/O in the cert (X.509 puts Issuer before Subject!).
-fn extract_x509_subject_cn_org(der: &[u8]) -> Option<String> {
-    // OID 2.5.4.3 (commonName): 06 03 55 04 03
-    // OID 2.5.4.10 (organizationName): 06 03 55 04 0A
-    let cn = find_last_oid_string(der, &[0x06, 0x03, 0x55, 0x04, 0x03]);
-    let org = find_last_oid_string(der, &[0x06, 0x03, 0x55, 0x04, 0x0A]);
-    match (cn, org) {
-        (Some(c), Some(o)) if !c.eq_ignore_ascii_case(&o) => Some(format!("{} ({})", c, o)),
-        (Some(c), _) => Some(c),
-        (None, Some(o)) => Some(o),
-        (None, None) => None,
-    }
+fn extract_x509_details(der: &[u8]) -> Option<TlsCertInfo> {
+    let cns = find_all_oid_strings(der, &[0x06, 0x03, 0x55, 0x04, 0x03]);
+    let orgs = find_all_oid_strings(der, &[0x06, 0x03, 0x55, 0x04, 0x0A]);
+    let subj_cn = cns.last().cloned();
+    let subj_org = orgs.last().cloned();
+    let is_self_signed = cns.len() >= 2 && cns.first() == cns.last();
+
+    let subject = match (subj_cn, subj_org) {
+        (Some(c), Some(o)) if !c.eq_ignore_ascii_case(&o) => format!("{} ({})", c, o),
+        (Some(c), _) => c,
+        (None, Some(o)) => o,
+        (None, None) => return None,
+    };
+
+    let (expired, expires_soon) = check_x509_validity(der);
+    Some(TlsCertInfo {
+        subject,
+        is_self_signed,
+        expired,
+        expires_soon,
+    })
 }
 
-fn find_last_oid_string(der: &[u8], oid_tlv: &[u8]) -> Option<String> {
-    let mut last: Option<String> = None;
+fn find_all_oid_strings(der: &[u8], oid_tlv: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
     let mut i = 0usize;
     while i + oid_tlv.len() + 2 <= der.len() {
         if &der[i..i + oid_tlv.len()] == oid_tlv {
             let val_pos = i + oid_tlv.len();
             let tag = der[val_pos];
-            // UTF8String (0x0C), PrintableString (0x13), IA5String (0x16), T61String (0x14)
             if matches!(tag, 0x0C | 0x13 | 0x14 | 0x16) {
                 if let Some((len, hdr_len)) = read_asn1_len(&der[val_pos + 1..]) {
                     let s_start = val_pos + 1 + hdr_len;
@@ -460,7 +552,7 @@ fn find_last_oid_string(der: &[u8], oid_tlv: &[u8]) -> Option<String> {
                             .trim()
                             .to_string();
                         if !s.is_empty() && s.chars().all(|c| !c.is_control()) {
-                            last = Some(s);
+                            out.push(s);
                         }
                     }
                 }
@@ -470,7 +562,80 @@ fn find_last_oid_string(der: &[u8], oid_tlv: &[u8]) -> Option<String> {
             i += 1;
         }
     }
-    last
+    out
+}
+
+/// Scans ASN.1 DER for the Validity SEQUENCE (`0x30 len [UTCTime/GeneralizedTime, UTCTime/GeneralizedTime]`)
+/// and checks whether `notAfter` is already expired or expiring within 30 days.
+fn check_x509_validity(der: &[u8]) -> (bool, bool) {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if now_secs <= 0 {
+        return (false, false);
+    }
+
+    let mut i = 0usize;
+    while i + 20 < der.len() {
+        if der[i] == 0x30 {
+            if let Some((seq_len, hdr_len)) = read_asn1_len(&der[i + 1..]) {
+                let inner_start = i + 1 + hdr_len;
+                if (24..=40).contains(&seq_len) && inner_start + seq_len <= der.len() {
+                    let inner = &der[inner_start..inner_start + seq_len];
+                    if let Some((_not_before, used)) = parse_asn1_time(inner) {
+                        if let Some((not_after, _)) = parse_asn1_time(&inner[used..]) {
+                            let expired = now_secs > not_after;
+                            let expires_soon = !expired && (not_after - now_secs) < 30 * 86_400;
+                            return (expired, expires_soon);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    (false, false)
+}
+
+fn parse_asn1_time(buf: &[u8]) -> Option<(i64, usize)> {
+    let tag = *buf.first()?;
+    let (len, hdr_len) = read_asn1_len(buf.get(1..)?)?;
+    let start = 1 + hdr_len;
+    let slice = buf.get(start..start + len)?;
+    let s = std::str::from_utf8(slice).ok()?;
+    let (year, rest) = match tag {
+        0x17 if len >= 13 && s.ends_with('Z') => {
+            let yy: i64 = s.get(0..2)?.parse().ok()?;
+            let y = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (y, &s[2..])
+        }
+        0x18 if len >= 15 && s.ends_with('Z') => {
+            let y: i64 = s.get(0..4)?.parse().ok()?;
+            (y, &s[4..])
+        }
+        _ => return None,
+    };
+    let month: i64 = rest.get(0..2)?.parse().ok()?;
+    let day: i64 = rest.get(2..4)?.parse().ok()?;
+    let hour: i64 = rest.get(4..6)?.parse().ok()?;
+    let min: i64 = rest.get(6..8)?.parse().ok()?;
+    let sec: i64 = rest.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let unix = days * 86_400 + hour * 3600 + min * 60 + sec;
+    Some((unix, start + len))
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 fn read_asn1_len(buf: &[u8]) -> Option<(usize, usize)> {
@@ -492,33 +657,23 @@ pub fn probe_smb_ntlm_info(stream: &mut TcpStream, timeout: Duration) -> Option<
     stream.set_read_timeout(Some(timeout)).ok()?;
     stream.set_write_timeout(Some(timeout)).ok()?;
 
-    // 1. Minimal SMB2 Negotiate Request (dialects: 0x0202, 0x0210, 0x0300)
     let smb2_neg: [u8; 106] = [
-        0x00, 0x00, 0x00, 0x66, // NetBIOS session length = 102
-        0xFE, b'S', b'M', b'B', // SMB2 magic
-        0x40, 0x00, // StructureSize = 64
-        0x00, 0x00, // CreditCharge
-        0x00, 0x00, 0x00, 0x00, // Status
-        0x00, 0x00, // Command = Negotiate (0)
-        0x01, 0x00, // CreditRequest
-        0x00, 0x00, 0x00, 0x00, // Flags
-        0x00, 0x00, 0x00, 0x00, // NextCommand
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // MessageId = 0
-        0x00, 0x00, 0x00, 0x00, // Reserved
-        0x00, 0x00, 0x00, 0x00, // TreeId
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // SessionId
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // Signature (16 bytes)
+        0x00, 0x00, 0x00, 0x66,
+        0xFE, b'S', b'M', b'B',
+        0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        // Negotiate body (36 + 6 = 42 bytes? Wait: 64 + 38 = 102)
-        0x24, 0x00, // StructureSize = 36
-        0x01, 0x00, // DialectCount = 1 (0x0202)
-        0x01, 0x00, // SecurityMode = signing enabled
-        0x00, 0x00, // Reserved
-        0x00, 0x00, 0x00, 0x00, // Capabilities
-        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // ClientGuid (16 bytes)
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x24, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
         0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // ClientStartTime
-        0x02, 0x02, // Dialect: SMB 2.0.2
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x02, 0x02,
     ];
     stream.write_all(&smb2_neg).ok()?;
     let mut resp = [0u8; 2048];
@@ -527,16 +682,14 @@ pub fn probe_smb_ntlm_info(stream: &mut TcpStream, timeout: Duration) -> Option<
         return None;
     }
 
-    // 2. SMB2 Session Setup Request carrying raw NTLMSSP Negotiate (Type 1)
     let ntlm_type1: [u8; 32] = [
-        b'N', b'T', b'L', b'M', b'S', b'S', b'P', 0x00, // Signature
-        0x01, 0x00, 0x00, 0x00, // MessageType = 1 (Negotiate)
-        0x07, 0x82, 0x08, 0xA2, // Flags: Unicode + OEM + RequestTarget + NTLM + TargetInfo + Extended
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // DomainNameFields
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // WorkstationFields
+        b'N', b'T', b'L', b'M', b'S', b'S', b'P', 0x00,
+        0x01, 0x00, 0x00, 0x00,
+        0x07, 0x82, 0x08, 0xA2,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
 
-    // Wrap NTLMSSP in minimal SPNEGO NegTokenInit
     let spnego_blob = wrap_spnego_ntlm(&ntlm_type1);
     let body_len = 24 + spnego_blob.len();
     let smb_len = 64 + body_len;
@@ -544,27 +697,26 @@ pub fn probe_smb_ntlm_info(stream: &mut TcpStream, timeout: Duration) -> Option<
     let mut pkt = Vec::with_capacity(4 + smb_len);
     pkt.extend_from_slice(&(smb_len as u32).to_be_bytes());
     pkt.extend_from_slice(b"\xFESMB");
-    pkt.extend_from_slice(&64u16.to_le_bytes()); // StructureSize
-    pkt.extend_from_slice(&0u16.to_le_bytes()); // CreditCharge
-    pkt.extend_from_slice(&0u32.to_le_bytes()); // Status
-    pkt.extend_from_slice(&1u16.to_le_bytes()); // Command = SessionSetup (1)
-    pkt.extend_from_slice(&1u16.to_le_bytes()); // CreditRequest
-    pkt.extend_from_slice(&0u32.to_le_bytes()); // Flags
-    pkt.extend_from_slice(&0u32.to_le_bytes()); // NextCommand
-    pkt.extend_from_slice(&1u64.to_le_bytes()); // MessageId = 1
-    pkt.extend_from_slice(&0u32.to_le_bytes()); // Reserved
-    pkt.extend_from_slice(&0u32.to_le_bytes()); // TreeId
-    pkt.extend_from_slice(&0u64.to_le_bytes()); // SessionId
-    pkt.extend_from_slice(&[0u8; 16]); // Signature
-    // Session Setup body (24 bytes fixed + security buffer)
-    pkt.extend_from_slice(&25u16.to_le_bytes()); // StructureSize = 25
-    pkt.push(0x00); // Flags
-    pkt.push(0x01); // SecurityMode
-    pkt.extend_from_slice(&0u32.to_le_bytes()); // Capabilities
-    pkt.extend_from_slice(&0u32.to_le_bytes()); // Channel
-    pkt.extend_from_slice(&(88u16).to_le_bytes()); // SecurityBufferOffset (64 + 24)
-    pkt.extend_from_slice(&(spnego_blob.len() as u16).to_le_bytes()); // SecurityBufferLength
-    pkt.extend_from_slice(&0u64.to_le_bytes()); // PreviousSessionId
+    pkt.extend_from_slice(&64u16.to_le_bytes());
+    pkt.extend_from_slice(&0u16.to_le_bytes());
+    pkt.extend_from_slice(&0u32.to_le_bytes());
+    pkt.extend_from_slice(&1u16.to_le_bytes());
+    pkt.extend_from_slice(&1u16.to_le_bytes());
+    pkt.extend_from_slice(&0u32.to_le_bytes());
+    pkt.extend_from_slice(&0u32.to_le_bytes());
+    pkt.extend_from_slice(&1u64.to_le_bytes());
+    pkt.extend_from_slice(&0u32.to_le_bytes());
+    pkt.extend_from_slice(&0u32.to_le_bytes());
+    pkt.extend_from_slice(&0u64.to_le_bytes());
+    pkt.extend_from_slice(&[0u8; 16]);
+    pkt.extend_from_slice(&25u16.to_le_bytes());
+    pkt.push(0x00);
+    pkt.push(0x01);
+    pkt.extend_from_slice(&0u32.to_le_bytes());
+    pkt.extend_from_slice(&0u32.to_le_bytes());
+    pkt.extend_from_slice(&(88u16).to_le_bytes());
+    pkt.extend_from_slice(&(spnego_blob.len() as u16).to_le_bytes());
+    pkt.extend_from_slice(&0u64.to_le_bytes());
     pkt.extend_from_slice(&spnego_blob);
 
     stream.write_all(&pkt).ok()?;
@@ -573,7 +725,6 @@ pub fn probe_smb_ntlm_info(stream: &mut TcpStream, timeout: Duration) -> Option<
 }
 
 fn wrap_spnego_ntlm(ntlm: &[u8]) -> Vec<u8> {
-    // Minimal ASN.1 GSS-API + SPNEGO NegTokenInit wrapping NTLMSSP OID (1.3.6.1.4.1.311.2.2.10)
     let spnego_oid = [0x06, 0x06, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x02];
     let ntlm_oid = [0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0A];
 
@@ -661,66 +812,76 @@ fn decode_utf16le(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&u16s).trim().to_string()
 }
 
-/// Runs a brief parallel multicast discovery burst (SSDP/UPnP + mDNS/DNS-SD + WS-Discovery)
-/// at the start of a scan (~750ms) to enrich routers, NAS, Apple, IoT, and ONVIF devices.
-pub fn run_multicast_discovery(local_ip: Option<Ipv4Addr>) -> MulticastDiscovery {
-    let mut merged = MulticastDiscovery::default();
-    let (ssdp, mdns, wsd) = std::thread::scope(|s| {
-        let h1 = s.spawn(move || discover_ssdp_upnp(local_ip, 650));
-        let h2 = s.spawn(move || discover_mdns_multicast(local_ip, 700));
-        let h3 = s.spawn(move || discover_ws_discovery(local_ip, 600));
-        (
-            h1.join().unwrap_or_default(),
-            h2.join().unwrap_or_default(),
-            h3.join().unwrap_or_default(),
-        )
+/// Runs SSDP/UPnP, mDNS/DNS-SD, and WS-Discovery concurrently with Stage 1 (zero barrier!),
+/// honoring `cancel` every ~60ms, binding explicit `IP_MULTICAST_IF` for multi-NIC Windows hosts,
+/// fetching UPnP XMLs in parallel, and streaming every discovery hit immediately via `on_hit`.
+pub fn run_multicast_streaming<F>(
+    local_ip: Option<Ipv4Addr>,
+    fetch_upnp_xml: bool,
+    cancel: &AtomicBool,
+    on_hit: F,
+) where
+    F: Fn(MulticastHit) + Sync,
+{
+    let on_hit_ref = &on_hit;
+    std::thread::scope(|s| {
+        s.spawn(move || discover_ssdp_upnp_streaming(local_ip, 650, fetch_upnp_xml, cancel, on_hit_ref));
+        s.spawn(move || discover_mdns_streaming(local_ip, 700, cancel, on_hit_ref));
+        s.spawn(move || discover_ws_discovery_streaming(local_ip, 600, cancel, on_hit_ref));
     });
-
-    for (ip, info) in ssdp {
-        merged.upnp_info.entry(ip).or_insert(info);
-    }
-    for (ip, name) in mdns.0 {
-        merged.hostnames.entry(ip).or_insert(name);
-    }
-    for (ip, svcs) in mdns.1 {
-        let entry = merged.services.entry(ip).or_default();
-        for svc in svcs {
-            if !entry.contains(&svc) {
-                entry.push(svc);
-            }
-        }
-    }
-    for (ip, info) in wsd {
-        merged
-            .upnp_info
-            .entry(ip)
-            .and_modify(|existing| {
-                if !existing.contains(&info) {
-                    existing.push_str(" | ");
-                    existing.push_str(&info);
-                }
-            })
-            .or_insert(info);
-    }
-
-    merged
 }
 
-fn bind_udp_for_local(local_ip: Option<Ipv4Addr>) -> Option<UdpSocket> {
-    if let Some(lip) = local_ip {
-        if let Ok(s) = UdpSocket::bind(SocketAddrV4::new(lip, 0)) {
-            return Some(s);
-        }
+fn bind_multicast_udp(local_ip: Option<Ipv4Addr>, group: Ipv4Addr) -> Option<UdpSocket> {
+    let sock = if let Some(lip) = local_ip {
+        UdpSocket::bind(SocketAddrV4::new(lip, 0)).or_else(|_| UdpSocket::bind("0.0.0.0:0"))
+    } else {
+        UdpSocket::bind("0.0.0.0:0")
     }
-    UdpSocket::bind("0.0.0.0:0").ok()
+    .ok()?;
+
+    let iface = local_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
+    let _ = sock.join_multicast_v4(&group, &iface);
+    set_multicast_outbound_if(&sock, local_ip);
+    Some(sock)
 }
 
-fn discover_ssdp_upnp(local_ip: Option<Ipv4Addr>, window_ms: u64) -> HashMap<Ipv4Addr, String> {
-    let mut results = HashMap::new();
-    let Some(sock) = bind_udp_for_local(local_ip) else {
-        return results;
+#[cfg(windows)]
+fn set_multicast_outbound_if(sock: &UdpSocket, local_ip: Option<Ipv4Addr>) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        setsockopt, IPPROTO_IP, IP_MULTICAST_IF, SOCKET,
     };
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
+    if let Some(lip) = local_ip {
+        let addr_be: u32 = u32::from_ne_bytes(lip.octets());
+        unsafe {
+            setsockopt(
+                sock.as_raw_socket() as SOCKET,
+                IPPROTO_IP as i32,
+                IP_MULTICAST_IF as i32,
+                &addr_be as *const u32 as *const u8,
+                std::mem::size_of::<u32>() as i32,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_multicast_outbound_if(_sock: &UdpSocket, _local_ip: Option<Ipv4Addr>) {}
+
+fn discover_ssdp_upnp_streaming<F>(
+    local_ip: Option<Ipv4Addr>,
+    window_ms: u64,
+    fetch_xml: bool,
+    cancel: &AtomicBool,
+    on_hit: &F,
+) where
+    F: Fn(MulticastHit) + Sync,
+{
+    let group = Ipv4Addr::new(239, 255, 255, 250);
+    let Some(sock) = bind_multicast_udp(local_ip, group) else {
+        return;
+    };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(60)));
 
     let req = concat!(
         "M-SEARCH * HTTP/1.1\r\n",
@@ -733,9 +894,10 @@ fn discover_ssdp_upnp(local_ip: Option<Ipv4Addr>, window_ms: u64) -> HashMap<Ipv
 
     let deadline = Instant::now() + Duration::from_millis(window_ms);
     let mut buf = [0u8; 2048];
+    let mut seen_srv: HashSet<Ipv4Addr> = HashSet::new();
     let mut locations: HashMap<Ipv4Addr, String> = HashMap::new();
 
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
         match sock.recv_from(&mut buf) {
             Ok((n, SocketAddr::V4(src))) => {
                 let ip = *src.ip();
@@ -763,21 +925,48 @@ fn discover_ssdp_upnp(local_ip: Option<Ipv4Addr>, window_ms: u64) -> HashMap<Ipv
                     }
                 }
                 if let Some(s) = srv {
-                    results.entry(ip).or_insert(s);
+                    if seen_srv.insert(ip) {
+                        on_hit(MulticastHit {
+                            ip,
+                            hostname: None,
+                            upnp_info: Some(s),
+                            services: Vec::new(),
+                        });
+                    }
                 }
             }
             _ => continue,
         }
     }
 
-    // Fetch up to 12 UPnP device XML descriptions quickly for friendlyName / modelName
-    for (ip, url) in locations.into_iter().take(12) {
-        if let Some(xml_info) = fetch_upnp_xml_summary(&url) {
-            results.insert(ip, xml_info);
+    // Fetch up to 12 UPnP XML descriptions IN PARALLEL (max 6 concurrent threads) instead of serially!
+    if fetch_xml && !cancel.load(Ordering::Relaxed) && !locations.is_empty() {
+        let items: Vec<(Ipv4Addr, String)> = locations.into_iter().take(12).collect();
+        for batch in items.chunks(6) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::scope(|s| {
+                for (ip, url) in batch {
+                    let ip = *ip;
+                    let url = url.as_str();
+                    s.spawn(move || {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if let Some(xml_info) = fetch_upnp_xml_summary(url) {
+                            on_hit(MulticastHit {
+                                ip,
+                                hostname: None,
+                                upnp_info: Some(xml_info),
+                                services: Vec::new(),
+                            });
+                        }
+                    });
+                }
+            });
         }
     }
-
-    results
 }
 
 fn fetch_upnp_xml_summary(url: &str) -> Option<String> {
@@ -792,17 +981,23 @@ fn fetch_upnp_xml_summary(url: &str) -> Option<String> {
     };
     let ip: Ipv4Addr = ip_str.parse().ok()?;
     let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(220)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(180)));
     let req = format!(
         "GET {} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
         path, host_port
     );
     stream.write_all(req.as_bytes()).ok()?;
+
     let mut buf = [0u8; 8192];
     let mut total = 0usize;
+    let deadline = Instant::now() + Duration::from_millis(350);
     while total < buf.len() {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remain));
         match stream.read(&mut buf[total..]) {
             Ok(0) => break,
             Ok(n) => total += n,
@@ -834,29 +1029,63 @@ fn fetch_upnp_xml_summary(url: &str) -> Option<String> {
     }
 }
 
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{}>", tag);
-    let close = format!("</{}>", tag);
-    let s = xml.find(&open)? + open.len();
-    let e = xml[s..].find(&close)?;
-    let val = xml[s..s + e].trim();
-    if val.is_empty() {
-        None
-    } else {
-        Some(val.chars().take(48).collect())
+/// Case-insensitive, namespace- and attribute-tolerant XML tag extractor.
+pub fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    let tag_low = tag.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(&tag_low) {
+        let pos = search_from + rel;
+        search_from = pos + tag_low.len();
+        if pos == 0 {
+            continue;
+        }
+        let prev = lower.as_bytes()[pos - 1];
+        // Match `<tag` or `<ns:tag`
+        if prev != b'<' && prev != b':' {
+            continue;
+        }
+        let after_idx = pos + tag_low.len();
+        let next_b = lower.as_bytes().get(after_idx).copied().unwrap_or(0);
+        if next_b != b'>' && !next_b.is_ascii_whitespace() {
+            continue;
+        }
+        let gt_rel = lower[after_idx..].find('>')?;
+        let val_start = after_idx + gt_rel + 1;
+        let close_needle = format!("{}>", tag_low);
+        // Find matching closing `</...tag>`
+        let mut close_pos = val_start;
+        while let Some(crel) = lower[close_pos..].find(&close_needle) {
+            let cidx = close_pos + crel;
+            if cidx >= 2 {
+                let prefix = &lower[val_start..cidx];
+                if let Some(lt) = prefix.rfind("</") {
+                    let val = xml[val_start..val_start + lt].trim();
+                    if !val.is_empty() {
+                        return Some(val.chars().take(48).collect());
+                    }
+                    break;
+                }
+            }
+            close_pos = cidx + close_needle.len();
+        }
     }
+    None
 }
 
-fn discover_mdns_multicast(
+fn discover_mdns_streaming<F>(
     local_ip: Option<Ipv4Addr>,
     window_ms: u64,
-) -> (HashMap<Ipv4Addr, String>, HashMap<Ipv4Addr, Vec<String>>) {
-    let mut hostnames: HashMap<Ipv4Addr, String> = HashMap::new();
-    let mut services: HashMap<Ipv4Addr, Vec<String>> = HashMap::new();
-    let Some(sock) = bind_udp_for_local(local_ip) else {
-        return (hostnames, services);
+    cancel: &AtomicBool,
+    on_hit: &F,
+) where
+    F: Fn(MulticastHit) + Sync,
+{
+    let group = Ipv4Addr::new(224, 0, 0, 251);
+    let Some(sock) = bind_multicast_udp(local_ip, group) else {
+        return;
     };
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(60)));
 
     let queries = [
         "_services._dns-sd._udp.local",
@@ -868,32 +1097,29 @@ fn discover_mdns_multicast(
         "_printer._tcp.local",
     ];
     for qname in queries {
-        let pkt = build_dns_query(qname, 12); // PTR
+        let pkt = build_dns_query(qname, 12);
         let _ = sock.send_to(&pkt, "224.0.0.251:5353");
     }
 
     let deadline = Instant::now() + Duration::from_millis(window_ms);
     let mut buf = [0u8; 2048];
-    while Instant::now() < deadline {
+    while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
         match sock.recv_from(&mut buf) {
             Ok((n, SocketAddr::V4(src))) => {
                 let ip = *src.ip();
                 let (found_names, found_svcs) = parse_mdns_response_records(&buf[..n]);
-                for name in found_names {
-                    hostnames.entry(ip).or_insert(name);
-                }
-                for svc in found_svcs {
-                    let list = services.entry(ip).or_default();
-                    if !list.contains(&svc) && list.len() < 6 {
-                        list.push(svc);
-                    }
+                if !found_names.is_empty() || !found_svcs.is_empty() {
+                    on_hit(MulticastHit {
+                        ip,
+                        hostname: found_names.into_iter().next(),
+                        upnp_info: None,
+                        services: found_svcs,
+                    });
                 }
             }
             _ => continue,
         }
     }
-
-    (hostnames, services)
 }
 
 fn build_dns_query(name: &str, qtype: u16) -> Vec<u8> {
@@ -907,7 +1133,7 @@ fn build_dns_query(name: &str, qtype: u16) -> Vec<u8> {
     }
     pkt.push(0x00);
     pkt.extend_from_slice(&qtype.to_be_bytes());
-    pkt.extend_from_slice(&0x8001u16.to_be_bytes()); // IN | QU
+    pkt.extend_from_slice(&0x8001u16.to_be_bytes());
     pkt
 }
 
@@ -953,7 +1179,6 @@ fn parse_mdns_response_records(buf: &[u8]) -> (Vec<String>, Vec<String>) {
         }
         match rtype {
             1 => {
-                // A record: rr_name is hostname.local
                 let cleaned = rr_name
                     .trim_end_matches(".local")
                     .trim_end_matches('.')
@@ -963,7 +1188,6 @@ fn parse_mdns_response_records(buf: &[u8]) -> (Vec<String>, Vec<String>) {
                 }
             }
             12 => {
-                // PTR record: service instance name
                 if let Some(target) = decode_dns_name(buf, pos, 0) {
                     if let Some(short) = target.split('.').next() {
                         if !short.is_empty() && !short.starts_with('_') {
@@ -973,7 +1197,6 @@ fn parse_mdns_response_records(buf: &[u8]) -> (Vec<String>, Vec<String>) {
                 }
             }
             33 => {
-                // SRV record: target hostname at offset +6
                 if rdlen > 6 {
                     if let Some(target) = decode_dns_name(buf, pos + 6, 0) {
                         let cleaned = target
@@ -994,12 +1217,19 @@ fn parse_mdns_response_records(buf: &[u8]) -> (Vec<String>, Vec<String>) {
     (names, svcs)
 }
 
-fn discover_ws_discovery(local_ip: Option<Ipv4Addr>, window_ms: u64) -> HashMap<Ipv4Addr, String> {
-    let mut results = HashMap::new();
-    let Some(sock) = bind_udp_for_local(local_ip) else {
-        return results;
+fn discover_ws_discovery_streaming<F>(
+    local_ip: Option<Ipv4Addr>,
+    window_ms: u64,
+    cancel: &AtomicBool,
+    on_hit: &F,
+) where
+    F: Fn(MulticastHit) + Sync,
+{
+    let group = Ipv4Addr::new(239, 255, 255, 250);
+    let Some(sock) = bind_multicast_udp(local_ip, group) else {
+        return;
     };
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(60)));
 
     let probe = concat!(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
@@ -1015,28 +1245,40 @@ fn discover_ws_discovery(local_ip: Option<Ipv4Addr>, window_ms: u64) -> HashMap<
 
     let deadline = Instant::now() + Duration::from_millis(window_ms);
     let mut buf = [0u8; 4096];
-    while Instant::now() < deadline {
+    let mut seen: HashSet<Ipv4Addr> = HashSet::new();
+    while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
         match sock.recv_from(&mut buf) {
             Ok((n, SocketAddr::V4(src))) => {
                 let ip = *src.ip();
+                if !seen.insert(ip) {
+                    continue;
+                }
                 let text = String::from_utf8_lossy(&buf[..n]);
                 let lower = text.to_ascii_lowercase();
-                if lower.contains("onvif") || lower.contains("networkvideotransmitter") {
-                    results.entry(ip).or_insert_with(|| "ONVIF 安防摄像头 (WSD)".to_string());
+                let info = if lower.contains("onvif") || lower.contains("networkvideotransmitter") {
+                    Some("ONVIF 安防摄像头 (WSD)".to_string())
                 } else if lower.contains("printdevice") || lower.contains("printer") {
-                    results.entry(ip).or_insert_with(|| "WSD 网络打印机".to_string());
+                    Some("WSD 网络打印机".to_string())
                 } else if lower.contains("computer") || lower.contains("pub:computer") {
-                    results.entry(ip).or_insert_with(|| "Windows WSD 主机".to_string());
+                    Some("Windows WSD 主机".to_string())
+                } else {
+                    None
+                };
+                if let Some(info) = info {
+                    on_hit(MulticastHit {
+                        ip,
+                        hostname: None,
+                        upnp_info: Some(info),
+                        services: Vec::new(),
+                    });
                 }
             }
             _ => continue,
         }
     }
-    results
 }
 
 /// Optional read-only SNMP v2c GET for sysDescr (1.3.6.1.2.1.1.1.0) and sysName (1.3.6.1.2.1.1.5.0).
-/// Only runs when the user explicitly provides a community string (never guessed).
 pub fn query_snmp_v2c(ip: Ipv4Addr, community: &str, timeout_ms: u64) -> Option<(String, String)> {
     let comm = community.trim();
     if comm.is_empty() {
@@ -1055,7 +1297,6 @@ pub fn query_snmp_v2c(ip: Ipv4Addr, community: &str, timeout_ms: u64) -> Option<
 }
 
 pub fn build_snmp_v2c_get(community: &str, req_id: u32) -> Vec<u8> {
-    // OID 1.3.6.1.2.1.1.1.0 (sysDescr) & 1.3.6.1.2.1.1.5.0 (sysName)
     let oid_descr = [0x06, 0x08, 0x2B, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00];
     let oid_name = [0x06, 0x08, 0x2B, 0x06, 0x01, 0x02, 0x01, 0x01, 0x05, 0x00];
     let null_val = [0x05, 0x00];
@@ -1076,21 +1317,20 @@ pub fn build_snmp_v2c_get(community: &str, req_id: u32) -> Vec<u8> {
     let vbl_seq = der_tlv(0x30, &vbl);
 
     let mut pdu = Vec::new();
-    pdu.extend_from_slice(&der_tlv(0x02, &req_id.to_be_bytes()[2..4])); // request-id
-    pdu.extend_from_slice(&[0x02, 0x01, 0x00]); // error-status = 0
-    pdu.extend_from_slice(&[0x02, 0x01, 0x00]); // error-index = 0
+    pdu.extend_from_slice(&der_tlv(0x02, &req_id.to_be_bytes()[2..4]));
+    pdu.extend_from_slice(&[0x02, 0x01, 0x00]);
+    pdu.extend_from_slice(&[0x02, 0x01, 0x00]);
     pdu.extend_from_slice(&vbl_seq);
     let get_pdu = der_tlv(0xA0, &pdu);
 
     let mut msg = Vec::new();
-    msg.extend_from_slice(&[0x02, 0x01, 0x01]); // version = 1 (SNMPv2c)
+    msg.extend_from_slice(&[0x02, 0x01, 0x01]);
     msg.extend_from_slice(&der_tlv(0x04, community.as_bytes()));
     msg.extend_from_slice(&get_pdu);
     der_tlv(0x30, &msg)
 }
 
 pub fn parse_snmp_v2c_strings(buf: &[u8]) -> Option<(String, String)> {
-    // Locate sysDescr and sysName OIDs in GetResponse varbinds and read following OCTET STRING (0x04)
     let oid_descr = [0x06, 0x08, 0x2B, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00];
     let oid_name = [0x06, 0x08, 0x2B, 0x06, 0x01, 0x02, 0x01, 0x01, 0x05, 0x00];
 
@@ -1126,21 +1366,40 @@ fn find_snmp_octet_after_oid(buf: &[u8], oid_tlv: &[u8]) -> Option<String> {
 }
 
 /// Detects transparent proxy / antivirus port interception by probing RFC 5737 TEST-NET-1 (192.0.2.1).
-/// Any port that "connects" to an unroutable TEST-NET address is being intercepted locally.
-pub fn detect_intercepted_ports(ports: &[u16], timeout_ms: u64) -> HashSet<u16> {
+/// Includes high canary ports (54321, 61234) to catch full-port transparent proxies even when scanning >16 ports.
+/// Returns `(intercepted_ports, tun_vpn_detected)`.
+/// If both high canary ports (54321, 61234) connect on RFC 5737 `192.0.2.1`, a full-port VPN/TUN
+/// adapter is intercepting public TEST-NET traffic — we do NOT exclude LAN ports in that case.
+pub fn detect_intercepted_ports(
+    ports: &[u16],
+    timeout_ms: u64,
+    cancel: &AtomicBool,
+) -> (HashSet<u16>, bool) {
     let mut intercepted = HashSet::new();
-    if ports.is_empty() {
-        return intercepted;
+    if ports.is_empty() || cancel.load(Ordering::Relaxed) {
+        return (intercepted, false);
     }
     let test_ip = Ipv4Addr::new(192, 0, 2, 1);
-    let probe_ports: Vec<u16> = ports.iter().copied().take(16).collect();
-    let timeout = Duration::from_millis(timeout_ms.clamp(60, 150));
+    const CANARY_A: u16 = 54321;
+    const CANARY_B: u16 = 61234;
 
+    let mut probe_ports: Vec<u16> = ports.iter().copied().take(32).collect();
+    if !probe_ports.contains(&CANARY_A) {
+        probe_ports.push(CANARY_A);
+    }
+    if !probe_ports.contains(&CANARY_B) {
+        probe_ports.push(CANARY_B);
+    }
+
+    let timeout = Duration::from_millis(timeout_ms.clamp(60, 140));
     let found = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for p in probe_ports {
             let found_ref = &found;
             s.spawn(move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
                 let addr = SocketAddr::V4(SocketAddrV4::new(test_ip, p));
                 if TcpStream::connect_timeout(&addr, timeout).is_ok() {
                     if let Ok(mut g) = found_ref.lock() {
@@ -1150,12 +1409,23 @@ pub fn detect_intercepted_ports(ports: &[u16], timeout_ms: u64) -> HashSet<u16> 
             });
         }
     });
+
+    let mut tun_detected = false;
     if let Ok(list) = found.into_inner() {
-        for p in list {
-            intercepted.insert(p);
+        let canary_hit = list.contains(&CANARY_A) && list.contains(&CANARY_B);
+        if canary_hit {
+            // Full-port TUN/VPN (e.g. Clash/Sing-box) intercepting public TEST-NET 192.0.2.1:
+            // do not nuke LAN port scans!
+            tun_detected = true;
+        } else {
+            for p in list {
+                if ports.contains(&p) {
+                    intercepted.insert(p);
+                }
+            }
         }
     }
-    intercepted
+    (intercepted, tun_detected)
 }
 
 pub fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
@@ -1215,7 +1485,6 @@ mod tests {
 
     #[test]
     fn test_http_header_multibyte_utf8_no_panic() {
-        // Multi-byte UTF-8 characters spanning byte index 7 would panic under naive &trimmed[..7]
         let malformed = "HTTP/1.1 200 OK\r\n中文头测试: value\r\nSERVER: nginx/1.24\r\n\r\n<title>Router &amp; NAS</title>";
         let (srv, title) = extract_http_info(malformed);
         assert_eq!(srv.as_deref(), Some("nginx/1.24"));
@@ -1223,20 +1492,50 @@ mod tests {
     }
 
     #[test]
-    fn test_x509_subject_extraction_prefers_subject_over_issuer() {
+    fn test_x509_subject_self_signed_and_expiry() {
         let mut fake_der = Vec::new();
-        // Issuer CN = "Root CA"
-        fake_der.extend_from_slice(&[0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x07]);
-        fake_der.extend_from_slice(b"Root CA");
+        // Issuer CN = "nas.local"
+        fake_der.extend_from_slice(&[0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x09]);
+        fake_der.extend_from_slice(b"nas.local");
+        // Validity SEQUENCE: notBefore=2020-01-01, notAfter=2022-01-01 (expired)
+        let nb = b"200101000000Z";
+        let na = b"220101000000Z";
+        let mut val_seq = Vec::new();
+        val_seq.push(0x17);
+        val_seq.push(nb.len() as u8);
+        val_seq.extend_from_slice(nb);
+        val_seq.push(0x17);
+        val_seq.push(na.len() as u8);
+        val_seq.extend_from_slice(na);
+        fake_der.extend_from_slice(&der_tlv(0x30, &val_seq));
         // Subject CN = "nas.local", O = "Synology Inc."
         fake_der.extend_from_slice(&[0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x09]);
         fake_der.extend_from_slice(b"nas.local");
         fake_der.extend_from_slice(&[0x06, 0x03, 0x55, 0x04, 0x0A, 0x13, 0x0D]);
         fake_der.extend_from_slice(b"Synology Inc.");
 
+        let info = extract_x509_details(&fake_der).unwrap();
+        assert_eq!(info.subject, "nas.local (Synology Inc.)");
+        assert!(info.is_self_signed);
+        assert!(info.expired);
+    }
+
+    #[test]
+    fn test_extract_xml_tag_with_namespace_and_attributes() {
+        let xml = r#"<root><ns:FriendlyName xml:lang="zh">LivingRoom Router</ns:FriendlyName><modelName>AX6000</modelName></root>"#;
+        assert_eq!(extract_xml_tag(xml, "friendlyName").as_deref(), Some("LivingRoom Router"));
+        assert_eq!(extract_xml_tag(xml, "modelName").as_deref(), Some("AX6000"));
+    }
+
+    #[test]
+    fn test_match_web_fingerprint() {
         assert_eq!(
-            extract_x509_subject_cn_org(&fake_der).as_deref(),
-            Some("nas.local (Synology Inc.)")
+            match_web_fingerprint(Some("uhttpd"), Some("LuCI - OpenWrt"), None, None, None),
+            Some("OpenWrt / LuCI")
+        );
+        assert_eq!(
+            match_web_fingerprint(None, Some("Proxmox Virtual Environment"), None, None, None),
+            Some("Proxmox VE")
         );
     }
 
@@ -1244,20 +1543,18 @@ mod tests {
     fn test_ntlm_challenge_target_info_parse() {
         let mut ntlm = vec![0u8; 48];
         ntlm[0..8].copy_from_slice(b"NTLMSSP\0");
-        ntlm[8..12].copy_from_slice(&2u32.to_le_bytes()); // Type 2
+        ntlm[8..12].copy_from_slice(&2u32.to_le_bytes());
 
         let mut av = Vec::new();
-        // MsvAvNbComputerName (1) = "WIN-SRV"
         let comp: Vec<u8> = "WIN-SRV".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
         av.extend_from_slice(&1u16.to_le_bytes());
         av.extend_from_slice(&(comp.len() as u16).to_le_bytes());
         av.extend_from_slice(&comp);
-        // MsvAvNbDomainName (2) = "CORP"
         let dom: Vec<u8> = "CORP".encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
         av.extend_from_slice(&2u16.to_le_bytes());
         av.extend_from_slice(&(dom.len() as u16).to_le_bytes());
         av.extend_from_slice(&dom);
-        av.extend_from_slice(&[0, 0, 0, 0]); // MsvAvEOL
+        av.extend_from_slice(&[0, 0, 0, 0]);
 
         ntlm[40..42].copy_from_slice(&(av.len() as u16).to_le_bytes());
         ntlm[44..48].copy_from_slice(&48u32.to_le_bytes());

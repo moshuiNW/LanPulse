@@ -1,27 +1,43 @@
-# LanPulse v1.2.0
+# LanPulse v2.0.0
 
 现代、极速、零外部依赖的单文件局域网 IP 扫描器（Rust + egui，Windows 原生 API，支持 GUI + 无头 CLI 双模式）。
 
-## v1.2.0 核心特性
-- **真·单文件零依赖**：静态链接，仅依赖 Windows 系统原生 DLL，内嵌多分辨率 `.ico`（16–128px）、`VS_VERSION_INFO` 版本资源与 Per-Monitor V2 高分屏清单；免安装、免 .NET、免 Npcap、免管理员权限。
-- **WSAPoll 非阻塞扫描引擎**：消除多层嵌套线程放大，单 worker 复用 `WSAPoll` 批量并发探测 32 端口并毫秒级响应 `Esc` 中断；结合 `GetIpNetTable2` 读取系统 ARP / IPv6 邻居缓存；内置 RFC 5737 保留地址透明代理/安全软件拦截检测，自动排除误报端口。
-- **多协议深度识别**：
-  - 扫描前并发组播发现：**SSDP / UPnP**（含设备 XML 型号/名称）、**组播 mDNS / DNS-SD**、**WS-Discovery**（ONVIF 摄像头 / Windows WSD）。
-  - 单机并发协议探针：**HTTPS TLS 证书 CN/O 提取**（无需 OpenSSL）、**SMB2 NTLM 主机名/域名探测**、**HTTP Server/`<title>`（含 Windows CP936 GBK 自动解码与 UTF-8 安全解析）**、**SSH/FTP/SMTP/RTSP Banner**、**可选只读 SNMP v2c**（仅使用用户显式输入的 community，绝不猜弱口令）。
-  - 离线 OUI 厂商库兼容 MA-L (24-bit) / MA-M (28-bit) / MA-S (36-bit) 最长前缀匹配，并支持 VMware / Hyper-V / VirtualBox / QEMU / Docker / Proxmox 虚拟化识别。
-- **高级运维与安全 Diff**：
-  - **右侧设备详情抽屉**：集中展示协议指纹、IPv6、OS 评分依据、延迟历史折线图、端口变更与一键 **Top 100 深度端口扫描**。
-  - **跨会话基线快照与异常告警**：支持保存/加载 JSON 基线快照，自动标记 `★ 新增`、`○ 离线`、`⚠ MAC 变更`（DHCP 抢占/ARP 异常）及 `+新开/-关闭` 端口 Diff。
-  - **定时轮询监控（Watch Mode）**：可配置间隔自动复扫，发现新增设备或 MAC 变更时提示音告警。
-  - **无头 CLI 模式**：同一个 `LanPulse.exe` 支持命令行直接扫描并导出 JSON/CSV。
+## v2.0.0 核心升级
+- **五档全链路扫描预设（Scan Profile）**：
+  - **⚡ 极速 (Turbo)**：邻居表预读 + 异步 `IcmpSendEcho2Ex` + 并行组播（零前置阻塞），不扫端口，`/24` 约 0.5–1.2s。
+  - **⚖️ 基础 (Standard，默认)**：异步 ICMP + 有界 `SendARP` 补漏 + Top-20 局域网常用端口 + 全协议指纹 + SRTT/RTTVAR 自适应超时。
+  - **🔬 全面 (Deep)**：Top-100 端口 + ICMP 重试 + 全 Banner / TLS 证书健康度 / SMB NTLM / UPnP XML / 可选 SNMP v2c 深度审计。
+  - **🌐 大网段 (Large Subnet)**：自动禁用 ARP 与组播，高并发异步 ICMP + Top-5 快速定性 + 确定性目标打散，适配 `/22~/16` 跨路由扫描。
+  - **🤫 低干扰 (Quiet)**：令牌桶限速 ≤20 pps + 被动组播优先，避免触发企业 IDS 或冲击脆弱 IoT / 工控设备。
+  - **🛠️ 自定义 (Custom)**：完整接管设置面板中的并发、限速、超时与自定义端口列表。
+- **零驱动高性能异步引擎**：
+  - 彻底消除前置组播屏障：SSDP / mDNS / WSD 与阶段 1 存活发现完全并发流式回填；多网卡环境通过 `IP_MULTICAST_IF` 显式绑定。
+  - Windows `IcmpSendEcho2Ex` 异步可中断 Ping + 扫描后置 `GetIpNetTable2` MAC/IPv6 收割，支持 ARP 冲突与 Proxy-ARP / Wi-Fi AP 隔离诊断。
+  - `WSAPoll` 单批上限提升至 128 端口、复用 `WSAPOLLFD` 缓冲、`SO_LINGER {1,0}` RST 秒回收临时端口避免 `TIME_WAIT` 耗尽，并将阶段 1 存活 `TcpStream` 直接移交阶段 2 并发抓取 Banner。
+  - 固定 8 线程有界 rDNS 池彻底根除 `getnameinfo` 游离线程泄漏；UI 表格改为零克隆按引用渲染 + 120ms 视图排序节流 + 单次遍历 KPI 统计。
+- **升级指纹、只读安全卫生体检与 OUI v2**：
+  - 内置最新 Wireshark `manuf` 编译的 `LPO2` 离线 OUI 库（`MA-L 40,538 + MA-M 6,750 + MA-S 11,932`）。
+  - 30+ 局域网 Web 管理界面指纹（OpenWrt / Proxmox / Synology / QNAP / UniFi / MikroTik / Hikvision / Home Assistant / Grafana / Portainer 等）+ 设备角色自动分类 + 禁 Ping (`Stealth`) 标识。
+  - 纯只读安全卫生提示（绝无弱口令爆破或攻击载荷，零 Defender 误报）：明文 Telnet/FTP/SMB1、未加密管理口、高危数据库/Docker/ADB 暴露、TLS 自签名/过期/即将过期证书、ARP 冲突提示。
+- **跨会话自动基线与 HTML5 审计报告**：
+  - 按 `(网关 MAC, 网段)` 自动隔离并持久化历史基线，杜绝不同办公/家庭同网段 `192.168.1.0/24` 串扰。
+  - 一键导出单文件响应式 **HTML5 审计与 Diff 报告**、UTF-8 BOM CSV（Excel 中文无乱码）与 JSON。
 
 ## CLI 命令行用法
 ```powershell
-# 自动扫描当前活跃网卡网段并输出结果表
-.\LanPulse.exe --cidr 192.168.1.0/24 --ports common
+# 使用预设快速扫描当前网段
+.\LanPulse.exe --profile turbo
+.\LanPulse.exe --cidr 192.168.1.0/24 --profile standard
 
-# 扫描运维常用端口并同时导出 JSON 和 CSV
-.\LanPulse.exe -t 192.168.1.0/24 -p devops -c 128 --json scan.json --csv scan.csv
+# 全面审计并同时导出 HTML 报告、JSON 与 CSV
+.\LanPulse.exe -t 192.168.1.0/24 --profile deep --html audit.html --json scan.json --csv scan.csv
+
+# 与历史基线快照对比（发现变更时返回退出码 3，适合计划任务/自动化巡检）
+.\LanPulse.exe -t 192.168.1.0/24 --profile standard --diff baseline.json --html diff.html
+
+# 大网段与低干扰扫描
+.\LanPulse.exe -t 10.10.0.0/20 --profile large --max-pps 800
+.\LanPulse.exe -t 192.168.1.0/24 --profile quiet
 
 # 查看全部参数
 .\LanPulse.exe --help
@@ -29,7 +45,7 @@
 
 ## 编译与测试
 ```bash
-# 运行单元测试
+# 运行全部单元测试
 cargo test
 
 # Windows 本地编译
@@ -40,7 +56,7 @@ rustup target add x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-## 更新离线 OUI 厂商库（支持 MA-L / MA-M / MA-S）
+## 更新离线 OUI 厂商库（LPO2：MA-L / MA-M / MA-S）
 ```bash
-python3 scripts/build_oui.py oui.csv mam.csv mas.csv -o src/oui_data.bin
+python3 scripts/build_oui.py wireshark_manuf -o src/oui_data.bin
 ```

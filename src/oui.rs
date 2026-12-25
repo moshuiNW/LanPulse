@@ -3,6 +3,11 @@
 /// - v2 format ("LPO2"): longest-prefix matching across 36-bit (MA-S), 28-bit (MA-M), and 24-bit (MA-L)
 const OUI_DATA: &[u8] = include_bytes!("oui_data.bin");
 
+/// Returns true when the locally administered unicast bit is set (randomized privacy MAC).
+pub fn is_locally_administered(mac: [u8; 6]) -> bool {
+    (mac[0] & 0x02) != 0 && (mac[0] & 0x01) == 0
+}
+
 pub fn lookup_vendor(mac: [u8; 6]) -> String {
     if OUI_DATA.len() >= 16 && &OUI_DATA[0..4] == b"LPO2" {
         if let Some(name) = lookup_v2(OUI_DATA, mac) {
@@ -14,8 +19,7 @@ pub fn lookup_vendor(mac: [u8; 6]) -> String {
         }
     }
 
-    // Locally administered bit (bit 1 of first octet) -> randomized privacy MAC (iOS / Android / Win11)
-    if (mac[0] & 0x02) != 0 && (mac[0] & 0x01) == 0 {
+    if is_locally_administered(mac) {
         return "随机 MAC (隐私地址)".to_string();
     }
     String::new()

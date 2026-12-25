@@ -21,7 +21,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("LanPulse v1.2 — 现代局域网扫描器")
+            .with_title(format!("LanPulse v{} — 现代局域网扫描器", env!("CARGO_PKG_VERSION")))
             .with_inner_size([1420.0, 860.0])
             .with_min_inner_size([1060.0, 620.0])
             .with_icon(Arc::new(generate_app_icon())),

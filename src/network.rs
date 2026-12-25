@@ -12,6 +12,7 @@ pub struct NetworkAdapter {
     pub prefix_len: u8,
     pub gateways: Vec<Ipv4Addr>,
     pub is_virtual: bool,
+    pub is_wifi: bool,
 }
 
 impl NetworkAdapter {
@@ -22,15 +23,25 @@ impl NetworkAdapter {
     }
 
     pub fn display_label(&self) -> String {
-        let tag = if self.is_virtual { "[虚拟] " } else { "" };
+        let tag = if self.is_virtual {
+            "[虚拟] "
+        } else if self.is_wifi {
+            "[Wi-Fi] "
+        } else {
+            ""
+        };
         format!("{}{}  ({}/{})", tag, self.name, self.ip, self.prefix_len)
     }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct NeighborCache {
-    /// Cached IPv4 -> MAC entries from OS ARP/neighbor table
+    /// Active/reachable IPv4 -> MAC entries from OS ARP/neighbor table (NlnsReachable / NlnsPermanent)
     pub ipv4_mac: HashMap<Ipv4Addr, [u8; 6]>,
+    /// Stale IPv4 -> MAC entries (NlnsStale): NEVER trusted alone as Online, used only to backfill MAC if ICMP/TCP proves host alive
+    pub ipv4_stale_mac: HashMap<Ipv4Addr, [u8; 6]>,
+    /// Cached IPv4 -> all observed active MACs (for duplicate IP / ARP spoofing detection)
+    pub ipv4_all_macs: HashMap<Ipv4Addr, Vec<[u8; 6]>>,
     /// Cached MAC -> IPv6 addresses from OS IPv6 neighbor table
     pub ipv6_by_mac: HashMap<[u8; 6], Vec<String>>,
 }
@@ -58,6 +69,42 @@ pub fn hash_targets(targets: &[Ipv4Addr]) -> u64 {
         u32::from(*ip).hash(&mut hasher);
     }
     hasher.finish()
+}
+
+/// Builds a filesystem-safe network profile key scoped by `(Gateway MAC, Target Scope)`
+/// so baselines never bleed across different customer/office/home LANs using the same 192.168.1.0/24.
+pub fn network_profile_key(gateway_mac: Option<&str>, target_scope: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    let gw = gateway_mac.unwrap_or("no-gw").trim().to_ascii_uppercase();
+    gw.hash(&mut hasher);
+    target_scope.trim().hash(&mut hasher);
+    let safe_gw: String = gw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
+    format!("{}_{:016x}", if safe_gw.is_empty() { "nogw" } else { &safe_gw }, hasher.finish())
+}
+
+/// Deterministic Fisher-Yates shuffle for large subnets (>= 256 targets) to avoid hitting
+/// sequential IPs on the same switch port / router ARP queue back-to-back.
+pub fn permute_targets(targets: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    let mut out = targets.to_vec();
+    if out.len() < 256 {
+        return out;
+    }
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15 ^ (out.len() as u64);
+    for i in (1..out.len()).rev() {
+        // SplitMix64 step
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let j = (z as usize) % (i + 1);
+        out.swap(i, j);
+    }
+    out
 }
 
 /// Parses CIDR (`192.168.1.0/24`), short range (`192.168.1.1-254`),
@@ -167,6 +214,8 @@ pub fn list_adapters() -> Vec<NetworkAdapter> {
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
     use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
+    const IF_TYPE_IEEE80211: u32 = 71;
+
     unsafe fn pwstr_to_string(ptr: *const u16) -> String {
         if ptr.is_null() {
             return String::new();
@@ -240,6 +289,11 @@ pub fn list_adapters() -> Vec<NetworkAdapter> {
                 ]
                 .iter()
                 .any(|kw| desc_lower.contains(kw));
+                let is_wifi = !is_virtual
+                    && (a.IfType == IF_TYPE_IEEE80211
+                        || desc_lower.contains("wi-fi")
+                        || desc_lower.contains("wireless")
+                        || desc_lower.contains("wlan"));
 
                 let mut gateways = Vec::new();
                 let mut gw = a.FirstGatewayAddress;
@@ -281,6 +335,7 @@ pub fn list_adapters() -> Vec<NetworkAdapter> {
                                 prefix_len,
                                 gateways: gateways.clone(),
                                 is_virtual,
+                                is_wifi,
                             });
                         }
                     }
@@ -291,8 +346,13 @@ pub fn list_adapters() -> Vec<NetworkAdapter> {
         }
     }
 
-    // Physical adapters first, then by name
-    adapters.sort_by(|a, b| a.is_virtual.cmp(&b.is_virtual).then(a.name.cmp(&b.name)));
+    // Physical adapters first (wired before Wi-Fi), then virtual, then by name
+    adapters.sort_by(|a, b| {
+        a.is_virtual
+            .cmp(&b.is_virtual)
+            .then(a.is_wifi.cmp(&b.is_wifi))
+            .then(a.name.cmp(&b.name))
+    });
     adapters
 }
 
@@ -305,11 +365,13 @@ pub fn list_adapters() -> Vec<NetworkAdapter> {
         prefix_len: 24,
         gateways: vec![Ipv4Addr::new(192, 168, 1, 1)],
         is_virtual: false,
+        is_wifi: false,
     }]
 }
 
 /// Reads the Windows OS neighbor cache (IPv4 ARP + IPv6 NDP) via `GetIpNetTable2`.
-/// Enables MAC-correlated IPv6 display and passive discovery of hosts that block ICMP/TCP.
+/// Enables MAC-correlated IPv6 display, instant pre-scan harvest, post-ICMP harvest,
+/// and duplicate IP / ARP conflict detection.
 #[cfg(windows)]
 pub fn read_neighbor_cache() -> NeighborCache {
     use std::net::Ipv6Addr;
@@ -337,7 +399,9 @@ pub fn read_neighbor_cache() -> NeighborCache {
                 continue;
             }
             let state = row.State;
-            if state != NlnsReachable && state != NlnsStale && state != NlnsPermanent {
+            let is_active = state == NlnsReachable || state == NlnsPermanent;
+            let is_stale = state == NlnsStale;
+            if !is_active && !is_stale {
                 continue;
             }
             let mac = [
@@ -357,7 +421,15 @@ pub fn read_neighbor_cache() -> NeighborCache {
                 let octets = row.Address.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes();
                 let ip = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
                 if !ip.is_multicast() && !ip.is_broadcast() && !ip.is_unspecified() {
-                    cache.ipv4_mac.entry(ip).or_insert(mac);
+                    if is_active {
+                        cache.ipv4_mac.entry(ip).or_insert(mac);
+                        let list = cache.ipv4_all_macs.entry(ip).or_default();
+                        if !list.contains(&mac) {
+                            list.push(mac);
+                        }
+                    } else {
+                        cache.ipv4_stale_mac.entry(ip).or_insert(mac);
+                    }
                 }
             } else if family == AF_INET6 {
                 let bytes = row.Address.Ipv6.sin6_addr.u.Byte;
@@ -414,6 +486,24 @@ mod tests {
             Ipv4Addr::new(192, 168, 1, 10),
         ];
         assert_ne!(hash_targets(&a), hash_targets(&b));
+    }
+
+    #[test]
+    fn test_permute_targets_preserves_elements() {
+        let orig = parse_targets("10.0.0.0/22").unwrap();
+        let perm = permute_targets(&orig);
+        assert_eq!(perm.len(), orig.len());
+        assert_ne!(perm, orig);
+        let mut sorted = perm;
+        sorted.sort_unstable();
+        assert_eq!(sorted, orig);
+    }
+
+    #[test]
+    fn test_network_profile_key_separates_same_cidr_different_gateways() {
+        let k1 = network_profile_key(Some("AA:BB:CC:11:22:33"), "192.168.1.0/24");
+        let k2 = network_profile_key(Some("DD:EE:FF:44:55:66"), "192.168.1.0/24");
+        assert_ne!(k1, k2);
     }
 
     #[test]

@@ -1,8 +1,12 @@
 use crate::actions::{self, BaselineSnapshot};
 use crate::config::AppConfig;
-use crate::network::{hash_targets, list_adapters, parse_targets, prefix_to_mask, NetworkAdapter};
+use crate::network::{
+    hash_targets, list_adapters, network_profile_key, parse_targets, prefix_to_mask,
+    read_neighbor_cache, NetworkAdapter,
+};
+use crate::oui::format_mac;
 use crate::scanner::{
-    parse_ports, HostEntry, HostStatus, ScanConfig, ScanEngine, ScanEvent, ScanPreset,
+    parse_ports, HostEntry, HostStatus, ScanConfig, ScanEngine, ScanEvent, ScanProfile,
 };
 use crate::ui::detail::render_detail_drawer;
 use crate::ui::menu::RowAction;
@@ -29,12 +33,21 @@ pub enum SortColumn {
     Ports,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct KpiStats {
+    pub online: usize,
+    pub new_count: usize,
+    pub offline: usize,
+    pub mac_changed: usize,
+    pub hygiene_alerts: usize,
+}
+
 pub struct LanPulseApp {
     pub config: AppConfig,
     pub adapters: Vec<NetworkAdapter>,
     pub selected_adapter: usize,
     pub target_input: String,
-    pub preset: ScanPreset,
+    pub profile: ScanProfile,
     pub show_settings: bool,
 
     // Reusable worker pool & event channel
@@ -48,18 +61,22 @@ pub struct LanPulseApp {
     cancel_flag: Arc<AtomicBool>,
     pub progress_done: usize,
     pub progress_total: usize,
+    pub enrich_done: usize,
+    pub enrich_total: usize,
     pub active_workers: usize,
     pub last_elapsed_ms: Option<u128>,
     pub scan_started_at: Option<Instant>,
     pub proxy_intercepted_ports: Vec<u16>,
+    pub diagnostic_warnings: Vec<String>,
     excluded_self_count: usize,
 
     // Watch Mode (periodic auto-rescan)
     pub watch_mode: bool,
     pub next_watch_at: Option<Instant>,
 
-    // Scoped Diff baseline (auto-updated per scan OR explicitly loaded from JSON snapshot)
+    // Scoped Diff baseline (auto-persisted by (Gateway MAC, CIDR) OR manually loaded JSON)
     last_scan_scope_hash: u64,
+    current_network_key: String,
     has_previous_scan: bool,
     pub loaded_baseline_name: Option<String>,
     previous_online_ips: HashSet<Ipv4Addr>,
@@ -71,6 +88,8 @@ pub struct LanPulseApp {
     rtt_history_map: HashMap<Ipv4Addr, Vec<u32>>,
     pub cached_visible_ips: Vec<Ipv4Addr>,
     view_dirty: bool,
+    force_view_refresh: bool,
+    last_view_refresh: Instant,
 
     // Filters & sorting
     pub search_query: String,
@@ -91,6 +110,7 @@ pub struct LanPulseApp {
 impl LanPulseApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let config = AppConfig::load();
+        let profile = config.profile;
         install_cjk_fonts(&cc.egui_ctx);
         apply_modern_style(&cc.egui_ctx, config.dark_mode);
 
@@ -106,7 +126,7 @@ impl LanPulseApp {
             adapters,
             selected_adapter: 0,
             target_input: default_target,
-            preset: ScanPreset::CommonServices,
+            profile,
             show_settings: false,
             engine: ScanEngine::new(),
             tx,
@@ -116,14 +136,18 @@ impl LanPulseApp {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             progress_done: 0,
             progress_total: 0,
+            enrich_done: 0,
+            enrich_total: 0,
             active_workers: 0,
             last_elapsed_ms: None,
             scan_started_at: None,
             proxy_intercepted_ports: Vec::new(),
+            diagnostic_warnings: Vec::new(),
             excluded_self_count: 0,
             watch_mode: false,
             next_watch_at: None,
             last_scan_scope_hash: 0,
+            current_network_key: String::new(),
             has_previous_scan: false,
             loaded_baseline_name: None,
             previous_online_ips: HashSet::new(),
@@ -133,6 +157,8 @@ impl LanPulseApp {
             rtt_history_map: HashMap::new(),
             cached_visible_ips: Vec::new(),
             view_dirty: false,
+            force_view_refresh: false,
+            last_view_refresh: Instant::now(),
             search_query: String::new(),
             only_new: false,
             only_with_ports: false,
@@ -151,6 +177,25 @@ impl LanPulseApp {
 
     pub fn mark_view_dirty(&mut self) {
         self.view_dirty = true;
+        self.force_view_refresh = true;
+    }
+
+    fn resolve_current_network_key(&self) -> String {
+        let gw_ip = self
+            .adapters
+            .get(self.selected_adapter)
+            .and_then(|a| a.gateways.first().copied());
+        let gw_mac = gw_ip.and_then(|ip| {
+            self.hosts
+                .get(&ip)
+                .filter(|h| !h.mac.is_empty())
+                .map(|h| h.mac.clone())
+                .or_else(|| {
+                    let cache = read_neighbor_cache();
+                    cache.ipv4_mac.get(&ip).map(|m| format_mac(*m))
+                })
+        });
+        network_profile_key(gw_mac.as_deref(), &self.target_input)
     }
 
     pub fn save_baseline_snapshot(&mut self) {
@@ -164,10 +209,16 @@ impl LanPulseApp {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let net_key = if self.current_network_key.is_empty() {
+            self.resolve_current_network_key()
+        } else {
+            self.current_network_key.clone()
+        };
         let snap = BaselineSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             saved_at_unix: ts,
             scope: self.target_input.clone(),
+            network_key: net_key,
             hosts: online_hosts,
         };
         let default_name = format!("LanPulse_baseline_{}.json", ts);
@@ -211,11 +262,37 @@ impl LanPulseApp {
         }
     }
 
+    pub fn export_html_report(&mut self) {
+        let list: Vec<&HostEntry> = self
+            .cached_visible_ips
+            .iter()
+            .filter_map(|ip| self.hosts.get(ip))
+            .collect();
+        let elapsed_secs = self.last_elapsed_ms.unwrap_or(0) as f64 / 1000.0;
+        let html = actions::hosts_to_html_diff_report(
+            &list,
+            &self.target_input,
+            self.profile.label(),
+            elapsed_secs,
+            self.loaded_baseline_name.as_deref(),
+        );
+        match actions::export_file("html", &html) {
+            Ok(Some(p)) => self.set_toast(format!("已导出 HTML 审计报告: {}", p.display()), false),
+            Ok(None) => {}
+            Err(e) => self.set_toast(e, true),
+        }
+    }
+
     fn build_scan_config(&self, scan_id: u64, targets: Vec<Ipv4Addr>) -> ScanConfig {
-        let ports = match self.preset {
-            ScanPreset::Custom => parse_ports(&self.config.custom_ports),
-            other => other.default_ports().to_vec(),
+        let params = self.profile.params();
+        let is_custom = self.profile == ScanProfile::Custom;
+
+        let ports = if is_custom {
+            parse_ports(&self.config.custom_ports)
+        } else {
+            params.ports.clone()
         };
+
         let adapter = self.adapters.get(self.selected_adapter);
         let gateways: HashSet<Ipv4Addr> = self
             .adapters
@@ -223,23 +300,83 @@ impl LanPulseApp {
             .flat_map(|a| a.gateways.iter().copied())
             .collect();
 
+        let concurrency = if is_custom {
+            self.config.concurrency
+        } else {
+            params.concurrency
+        };
+        let max_pps = if is_custom {
+            self.config.max_pps
+        } else {
+            params.max_pps
+        };
+        let ping_timeout_ms = if is_custom {
+            self.config.ping_timeout_ms
+        } else {
+            params.icmp_timeout_ms
+        };
+        let tcp_timeout_ms = if is_custom {
+            self.config.tcp_timeout_ms
+        } else {
+            params.tcp_timeout_ms as u64
+        };
+        let enable_multicast = if is_custom {
+            self.config.enable_multicast_discovery
+        } else {
+            params.enable_multicast_async && self.config.enable_multicast_discovery
+        };
+        let resolve_hostname = if is_custom {
+            self.config.resolve_hostname
+        } else {
+            params.enable_rdns && self.config.resolve_hostname
+        };
+        let enable_tls_smb_probe = if is_custom {
+            self.config.enable_tls_smb_probe
+        } else {
+            params.enable_tls_smb && self.config.enable_tls_smb_probe
+        };
+        let arp_fallback_icmp = if is_custom {
+            self.config.arp_fallback_icmp
+        } else {
+            params.use_tcp_ping_fallback
+        };
+
         ScanConfig {
             scan_id,
+            profile: self.profile,
             targets,
             local_ip: adapter.map(|a| a.ip),
             local_prefix: adapter.map(|a| a.prefix_len).unwrap_or(24),
             gateways,
             is_virtual_adapter: adapter.map(|a| a.is_virtual).unwrap_or(false),
-            arp_fallback_icmp: self.config.arp_fallback_icmp,
-            enable_multicast_discovery: self.config.enable_multicast_discovery,
-            enable_tls_smb_probe: self.config.enable_tls_smb_probe,
+            is_wifi_adapter: adapter.map(|a| a.is_wifi).unwrap_or(false),
+            auto_wifi_throttle: self.config.auto_wifi_throttle,
+            adaptive_rtt: self.config.adaptive_rtt,
+            arp_fallback_threads: params.arp_fallback_threads,
+            max_pps,
+            skip_icmp_if_arp_alive: params.skip_icmp_if_arp_alive,
+            icmp_retries: params.icmp_retries,
+            arp_fallback_icmp,
+            enable_multicast_discovery: enable_multicast,
+            fetch_upnp_xml: params.fetch_upnp_xml,
+            enable_netbios_mdns_unicast: params.enable_netbios_mdns_unicast && resolve_hostname,
+            enable_banners: params.enable_banners,
+            enable_tls_smb_probe,
             enable_proxy_check: self.config.enable_proxy_check,
-            snmp_community: self.config.snmp_community.clone(),
+            snmp_community: if params.enable_snmp || is_custom {
+                self.config.snmp_community.clone()
+            } else {
+                String::new()
+            },
             ports,
-            concurrency: self.config.concurrency,
-            ping_timeout_ms: self.config.ping_timeout_ms,
-            tcp_timeout_ms: self.config.tcp_timeout_ms,
-            resolve_hostname: self.config.resolve_hostname,
+            concurrency,
+            ping_timeout_ms,
+            tcp_timeout_ms,
+            tcp_timeout_min_ms: params.tcp_timeout_min_ms as u64,
+            tcp_timeout_max_ms: params.tcp_timeout_max_ms as u64,
+            banner_timeout_ms: params.banner_timeout_ms as u64,
+            rdns_timeout_ms: params.rdns_timeout_ms as u64,
+            resolve_hostname,
             detect_os: self.config.detect_os,
         }
     }
@@ -259,6 +396,8 @@ impl LanPulseApp {
         if let Some(t) = self.scan_started_at {
             self.last_elapsed_ms = Some(t.elapsed().as_millis());
         }
+        self.force_view_refresh = true;
+        self.view_dirty = true;
         self.set_toast(
             format!("已立即停止扫描（保留已发现的 {} 台设备）", self.hosts.len()),
             false,
@@ -294,8 +433,10 @@ impl LanPulseApp {
             }
         }
 
-        // Collision-free hash over full target list; preserve explicit loaded baseline if present
         let scope_hash = hash_targets(&targets);
+        let net_key = self.resolve_current_network_key();
+        self.current_network_key = net_key.clone();
+
         if self.loaded_baseline_name.is_none() {
             if scope_hash == self.last_scan_scope_hash && !self.hosts.is_empty() {
                 self.has_previous_scan = true;
@@ -309,9 +450,18 @@ impl LanPulseApp {
                 }
             } else {
                 self.last_scan_scope_hash = scope_hash;
-                self.has_previous_scan = false;
                 self.previous_online_ips.clear();
                 self.previous_hosts.clear();
+                // Try loading persisted auto-baseline for this (Gateway MAC, CIDR) network
+                if let Some(snap) = actions::load_auto_baseline(&net_key) {
+                    for h in snap.hosts {
+                        self.previous_online_ips.insert(h.ip);
+                        self.previous_hosts.insert(h.ip, h);
+                    }
+                    self.has_previous_scan = !self.previous_hosts.is_empty();
+                } else {
+                    self.has_previous_scan = false;
+                }
             }
         } else {
             self.last_scan_scope_hash = scope_hash;
@@ -323,16 +473,22 @@ impl LanPulseApp {
         self.hosts.clear();
         self.cached_visible_ips.clear();
         self.proxy_intercepted_ports.clear();
+        self.diagnostic_warnings.clear();
         self.view_dirty = true;
+        self.force_view_refresh = true;
         self.progress_done = 0;
         self.progress_total = targets.len();
-        self.active_workers = self.config.concurrency.min(targets.len());
+        self.enrich_done = 0;
+        self.enrich_total = 0;
         self.last_elapsed_ms = None;
         self.scan_started_at = Some(Instant::now());
         self.is_scanning = true;
         self.cancel_flag = Arc::new(AtomicBool::new(false));
 
         let config = self.build_scan_config(current_scan_id, targets);
+        self.active_workers = config.concurrency.min(self.progress_total);
+        let eff_concurrency = config.concurrency;
+
         self.engine.start_scan(
             config,
             self.tx.clone(),
@@ -341,14 +497,17 @@ impl LanPulseApp {
         );
 
         let excl_msg = if self.excluded_self_count > 0 {
-            " · 已排除本机 IP"
+            " · 已排除本机"
         } else {
             ""
         };
         self.set_toast(
             format!(
-                "开始扫描 {} 个目标（并发 {} 线程{}）",
-                self.progress_total, self.config.concurrency, excl_msg
+                "[{}] 开始扫描 {} 个目标（并发 {}{}）",
+                self.profile.label(),
+                self.progress_total,
+                eff_concurrency,
+                excl_msg
             ),
             false,
         );
@@ -385,7 +544,6 @@ impl LanPulseApp {
     }
 
     fn apply_diff_and_history(&mut self, entry: &mut HostEntry) {
-        // Record RTT history (keep last 24 samples)
         if let Some(ms) = entry.rtt_ms {
             let hist = self.rtt_history_map.entry(entry.ip).or_default();
             if hist.last().copied() != Some(ms) || hist.is_empty() {
@@ -401,11 +559,9 @@ impl LanPulseApp {
 
         if self.has_previous_scan {
             if let Some(prev) = self.previous_hosts.get(&entry.ip) {
-                // Detect MAC change for the same IP (DHCP lease swap or ARP spoofing)
                 if !prev.mac.is_empty() && !entry.mac.is_empty() && prev.mac != entry.mac {
                     entry.mac_changed_from = Some(prev.mac.clone());
                 }
-                // Compute Port Diff once Stage 2 enrichment completes
                 if !entry.enriching {
                     let prev_set: HashSet<u16> = prev.open_ports.iter().copied().collect();
                     let curr_set: HashSet<u16> = entry.open_ports.iter().copied().collect();
@@ -447,6 +603,12 @@ impl LanPulseApp {
                         true,
                     );
                 }
+                ScanEvent::DiagnosticWarning { scan_id, message } if scan_id == active_id => {
+                    if !self.diagnostic_warnings.contains(&message) {
+                        self.diagnostic_warnings.push(message.clone());
+                    }
+                    self.set_toast(message, true);
+                }
                 ScanEvent::HostFound { scan_id, mut entry } if scan_id == active_id => {
                     entry.note = self.config.get_note(&entry.mac, entry.ip);
                     self.apply_diff_and_history(&mut entry);
@@ -466,14 +628,92 @@ impl LanPulseApp {
                     self.hosts.insert(entry.ip, entry);
                     self.view_dirty = true;
                 }
+                ScanEvent::MulticastEnriched { scan_id, hit } if scan_id == active_id => {
+                    if let Some(entry) = self.hosts.get_mut(&hit.ip) {
+                        let mut changed = false;
+                        if entry.hostname.is_empty() {
+                            if let Some(name) = hit.hostname {
+                                entry.hostname = name;
+                                changed = true;
+                            }
+                        }
+                        if entry.upnp_info.is_empty() {
+                            if let Some(upnp) = hit.upnp_info {
+                                entry.upnp_info = upnp;
+                                changed = true;
+                            }
+                        }
+                        for s in hit.services {
+                            if !entry.services.contains(&s) {
+                                entry.services.push(s);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            entry.rebuild_search_blob();
+                            self.view_dirty = true;
+                        }
+                    }
+                }
+                ScanEvent::PostHarvestUpdate {
+                    scan_id,
+                    mac_backfills,
+                    arp_conflicts,
+                    proxy_arp_ips,
+                } if scan_id == active_id => {
+                    let mut changed = false;
+                    for (ip, mac, vendor, ipv6s) in mac_backfills {
+                        if let Some(entry) = self.hosts.get_mut(&ip) {
+                            if entry.mac.is_empty() {
+                                entry.mac = mac;
+                                entry.note = self.config.get_note(&entry.mac, ip);
+                                changed = true;
+                            }
+                            if entry.vendor.is_empty() && !vendor.is_empty() {
+                                entry.vendor = vendor;
+                                changed = true;
+                            }
+                            for v6 in ipv6s {
+                                if !entry.ipv6_addrs.contains(&v6) {
+                                    entry.ipv6_addrs.push(v6);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                entry.rebuild_search_blob();
+                            }
+                        }
+                    }
+                    for ip in arp_conflicts {
+                        if let Some(entry) = self.hosts.get_mut(&ip) {
+                            entry.push_hygiene_flag("ARP 冲突 (同 IP 多 MAC)");
+                            entry.rebuild_search_blob();
+                            changed = true;
+                        }
+                    }
+                    for ip in proxy_arp_ips {
+                        if let Some(entry) = self.hosts.get_mut(&ip) {
+                            entry.push_hygiene_flag("疑似 Proxy-ARP / 虚拟映射");
+                            entry.rebuild_search_blob();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        self.view_dirty = true;
+                    }
+                }
                 ScanEvent::Progress {
                     scan_id,
                     done,
                     total,
+                    enrich_done,
+                    enrich_total,
                     active_workers,
                 } if scan_id == active_id => {
                     self.progress_done = done;
                     self.progress_total = total;
+                    self.enrich_done = enrich_done;
+                    self.enrich_total = enrich_total;
                     self.active_workers = active_workers;
                 }
                 ScanEvent::Finished {
@@ -498,7 +738,10 @@ impl LanPulseApp {
                             self.hosts.insert(ip, e);
                             if deep_scan {
                                 self.set_toast(
-                                    format!("{} Top100 深度扫描完成：发现 {} 个开放端口", ip, port_cnt),
+                                    format!(
+                                        "{} Top100 深度扫描完成：发现 {} 个开放端口",
+                                        ip, port_cnt
+                                    ),
                                     false,
                                 );
                             } else {
@@ -515,6 +758,7 @@ impl LanPulseApp {
                         }
                     }
                     self.view_dirty = true;
+                    self.force_view_refresh = true;
                 }
                 _ => {}
             }
@@ -524,6 +768,8 @@ impl LanPulseApp {
             self.is_scanning = false;
             self.active_workers = 0;
             self.last_elapsed_ms = Some(elapsed_ms);
+            self.force_view_refresh = true;
+            self.view_dirty = true;
 
             if !cancelled && self.has_previous_scan {
                 for (ip, prev) in &self.previous_hosts {
@@ -537,7 +783,31 @@ impl LanPulseApp {
                         self.hosts.insert(*ip, offline);
                     }
                 }
-                self.view_dirty = true;
+            }
+
+            // Persist auto-baseline scoped by (Gateway MAC, Target Scope) when no manual baseline is locked
+            if !cancelled && self.loaded_baseline_name.is_none() && !self.hosts.is_empty() {
+                let net_key = self.resolve_current_network_key();
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let online_hosts: Vec<HostEntry> = self
+                    .hosts
+                    .values()
+                    .filter(|h| h.status != HostStatus::Offline)
+                    .cloned()
+                    .collect();
+                if !online_hosts.is_empty() {
+                    let snap = BaselineSnapshot {
+                        version: env!("CARGO_PKG_VERSION").to_string(),
+                        saved_at_unix: ts,
+                        scope: self.target_input.clone(),
+                        network_key: net_key.clone(),
+                        hosts: online_hosts,
+                    };
+                    actions::save_auto_baseline(&net_key, &snap);
+                }
             }
 
             if self.watch_mode {
@@ -546,43 +816,61 @@ impl LanPulseApp {
             }
 
             if !cancelled {
-                let online = self
-                    .hosts
-                    .values()
-                    .filter(|h| h.status != HostStatus::Offline)
-                    .count();
-                let new_cnt = self
-                    .hosts
-                    .values()
-                    .filter(|h| h.status == HostStatus::New)
-                    .count();
-                let mac_chg = self
-                    .hosts
-                    .values()
-                    .filter(|h| h.mac_changed_from.is_some())
-                    .count();
-                if self.watch_mode && self.config.watch_sound_alert && (new_cnt > 0 || mac_chg > 0)
+                let stats = self.compute_kpi_stats();
+                if self.watch_mode
+                    && self.config.watch_sound_alert
+                    && (stats.new_count > 0 || stats.mac_changed > 0)
                 {
                     actions::play_alert_beep();
                 }
                 self.set_toast(
                     format!(
-                        "扫描完成：发现 {} 台在线设备（新增 {}，MAC变更 {}），耗时 {:.2}s",
-                        online,
-                        new_cnt,
-                        mac_chg,
+                        "扫描完成：发现 {} 台在线（新增 {}，MAC变更 {}，安全提示 {}），耗时 {:.2}s",
+                        stats.online,
+                        stats.new_count,
+                        stats.mac_changed,
+                        stats.hygiene_alerts,
                         elapsed_ms as f64 / 1000.0
                     ),
-                    mac_chg > 0,
+                    stats.mac_changed > 0,
                 );
             }
         }
+    }
+
+    fn compute_kpi_stats(&self) -> KpiStats {
+        let mut s = KpiStats::default();
+        for h in self.hosts.values() {
+            match h.status {
+                HostStatus::Online => s.online += 1,
+                HostStatus::New => {
+                    s.online += 1;
+                    s.new_count += 1;
+                }
+                HostStatus::Offline => s.offline += 1,
+            }
+            if h.mac_changed_from.is_some() {
+                s.mac_changed += 1;
+            }
+            if !h.hygiene_flags.is_empty() {
+                s.hygiene_alerts += 1;
+            }
+        }
+        s
     }
 
     fn refresh_visible_cache_if_needed(&mut self) {
         if !self.view_dirty {
             return;
         }
+        // Throttle O(N log N) sorting to ~120ms during active scans to prevent UI frame drops.
+        if self.is_scanning
+            && !self.force_view_refresh
+            && self.last_view_refresh.elapsed() < Duration::from_millis(120)
+        {
+            return;
+        }
+
         let q = self.search_query.trim().to_lowercase();
         let mut list: Vec<&HostEntry> = self
             .hosts
@@ -632,6 +920,8 @@ impl LanPulseApp {
 
         self.cached_visible_ips = list.into_iter().map(|h| h.ip).collect();
         self.view_dirty = false;
+        self.force_view_refresh = false;
+        self.last_view_refresh = Instant::now();
     }
 
     pub fn sort_header(
@@ -670,7 +960,7 @@ impl LanPulseApp {
                 self.sort_col = col;
                 self.sort_asc = true;
             }
-            self.view_dirty = true;
+            self.mark_view_dirty();
         }
     }
 
@@ -747,36 +1037,9 @@ impl eframe::App for LanPulseApp {
             }
         }
 
-        let online_count = self
-            .hosts
-            .values()
-            .filter(|h| h.status != HostStatus::Offline)
-            .count();
-        let new_count = self
-            .hosts
-            .values()
-            .filter(|h| h.status == HostStatus::New)
-            .count();
-        let offline_count = self
-            .hosts
-            .values()
-            .filter(|h| h.status == HostStatus::Offline)
-            .count();
-        let mac_change_count = self
-            .hosts
-            .values()
-            .filter(|h| h.mac_changed_from.is_some())
-            .count();
-
-        render_top_bar(
-            self,
-            ctx,
-            palette,
-            online_count,
-            new_count,
-            offline_count,
-            mac_change_count,
-        );
+        // Single-pass KPI computation (replaces 4 separate full HashMap traversals per frame)
+        let kpi = self.compute_kpi_stats();
+        render_top_bar(self, ctx, palette, kpi);
 
         egui::TopBottomPanel::bottom("bottom_panel")
             .frame(
@@ -802,7 +1065,7 @@ impl eframe::App for LanPulseApp {
                     } else {
                         ui.label(
                             RichText::new(
-                                "点击状态/OS/主机名打开右侧详情抽屉 · 左键 IP/MAC 直接复制 · 任意列右键快捷菜单 / Top100 深度扫描 / WoL",
+                                "点击状态/OS/主机名打开右侧详情 · 左键 IP/MAC 直接复制 · 右键菜单支持 Top100 深度扫 / WoL · 自动按网关隔离历史基线",
                             )
                             .color(palette.text_secondary)
                             .size(12.5),

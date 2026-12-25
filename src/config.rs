@@ -1,3 +1,4 @@
+use crate::scanner::ScanProfile;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -7,9 +8,13 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub profile: ScanProfile,
     pub concurrency: usize,
+    pub max_pps: u32,
     pub ping_timeout_ms: u32,
     pub tcp_timeout_ms: u64,
+    pub adaptive_rtt: bool,
+    pub auto_wifi_throttle: bool,
     pub resolve_hostname: bool,
     pub detect_os: bool,
     pub exclude_self: bool,
@@ -34,14 +39,19 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let std_p = ScanProfile::Standard.params();
         Self {
-            concurrency: 128,
-            ping_timeout_ms: 260,
-            tcp_timeout_ms: 180,
+            profile: ScanProfile::Standard,
+            concurrency: std_p.concurrency,
+            max_pps: std_p.max_pps,
+            ping_timeout_ms: std_p.icmp_timeout_ms,
+            tcp_timeout_ms: std_p.tcp_timeout_ms as u64,
+            adaptive_rtt: true,
+            auto_wifi_throttle: true,
             resolve_hostname: true,
             detect_os: true,
             exclude_self: true,
-            arp_fallback_icmp: false,
+            arp_fallback_icmp: true,
             enable_multicast_discovery: true,
             enable_tls_smb_probe: true,
             enable_proxy_check: true,
@@ -59,6 +69,41 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Applies a named ScanProfile's recommended parameters to the editable config fields.
+    pub fn apply_profile(&mut self, profile: ScanProfile) {
+        self.profile = profile;
+        if profile == ScanProfile::Custom {
+            return;
+        }
+        let p = profile.params();
+        self.concurrency = p.concurrency;
+        self.max_pps = p.max_pps;
+        self.ping_timeout_ms = p.icmp_timeout_ms;
+        self.tcp_timeout_ms = p.tcp_timeout_ms as u64;
+        self.enable_multicast_discovery = p.enable_multicast_async;
+        self.resolve_hostname = p.enable_rdns || p.enable_netbios_mdns_unicast;
+        self.detect_os = p.enable_banners || p.enable_tls_smb || p.enable_multicast_async;
+        self.enable_tls_smb_probe = p.enable_tls_smb;
+        self.arp_fallback_icmp = p.use_tcp_ping_fallback;
+    }
+
+    pub fn data_dir() -> PathBuf {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if dir.join("LanPulse.json").exists() {
+                    return dir.to_path_buf();
+                }
+            }
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("LanPulse");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".config").join("lanpulse");
+        }
+        PathBuf::from(".")
+    }
+
     pub fn config_path() -> PathBuf {
         // Portable mode: if LanPulse.json already exists next to executable, use it.
         if let Ok(exe) = std::env::current_exe() {
@@ -70,7 +115,6 @@ impl AppConfig {
             }
         }
 
-        // Standard user config location (%APPDATA%\LanPulse\config.json on Windows)
         if let Some(appdata) = std::env::var_os("APPDATA") {
             return PathBuf::from(appdata).join("LanPulse").join("config.json");
         }
@@ -87,9 +131,9 @@ impl AppConfig {
         let path = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
-                cfg.concurrency = cfg.concurrency.clamp(16, 256);
-                cfg.ping_timeout_ms = cfg.ping_timeout_ms.clamp(80, 2000);
-                cfg.tcp_timeout_ms = cfg.tcp_timeout_ms.clamp(50, 1500);
+                cfg.concurrency = cfg.concurrency.clamp(8, 512);
+                cfg.ping_timeout_ms = cfg.ping_timeout_ms.clamp(60, 2000);
+                cfg.tcp_timeout_ms = cfg.tcp_timeout_ms.clamp(50, 2000);
                 cfg.watch_interval_secs = cfg.watch_interval_secs.clamp(10, 3600);
                 return cfg;
             }
@@ -119,22 +163,21 @@ impl AppConfig {
     }
 
     /// Saves note: stores exclusively under MAC when available (clearing stale IP fallback),
-    /// and under IP only when MAC is absent (routed subnets).
+    /// and under IP only when MAC is absent (routed subnets). Trims leading/trailing whitespace.
     pub fn set_note(&mut self, mac: &str, ip: Ipv4Addr, note: String) {
-        let trimmed = note.trim();
+        let trimmed = note.trim().to_string();
         let ip_key = ip.to_string();
         if !mac.is_empty() {
             if trimmed.is_empty() {
                 self.notes_by_mac.remove(mac);
             } else {
-                self.notes_by_mac.insert(mac.to_string(), note);
+                self.notes_by_mac.insert(mac.to_string(), trimmed);
             }
-            // Clear any legacy IP-keyed note so a future DHCP tenant on this IP never inherits it
             self.notes_by_ip.remove(&ip_key);
         } else if trimmed.is_empty() {
             self.notes_by_ip.remove(&ip_key);
         } else {
-            self.notes_by_ip.insert(ip_key, note);
+            self.notes_by_ip.insert(ip_key, trimmed);
         }
     }
 }
@@ -147,19 +190,29 @@ mod tests {
     fn test_note_does_not_leak_across_dhcp_ip_reuse() {
         let mut cfg = AppConfig::default();
         let ip = Ipv4Addr::new(192, 168, 1, 10);
-        cfg.set_note("AA:BB:CC:DD:EE:01", ip, "Device A".into());
+        cfg.set_note("AA:BB:CC:DD:EE:01", ip, "  Device A  ".into());
 
-        // Same device on a new IP keeps its note
         assert_eq!(
             cfg.get_note("AA:BB:CC:DD:EE:01", Ipv4Addr::new(192, 168, 1, 99)),
             "Device A"
         );
-        // Different device reusing .10 does NOT inherit Device A's note
         assert_eq!(cfg.get_note("AA:BB:CC:DD:EE:02", ip), "");
 
-        // Routed host without MAC falls back to IP
         let routed_ip = Ipv4Addr::new(10, 20, 30, 40);
         cfg.set_note("", routed_ip, "Remote Server".into());
         assert_eq!(cfg.get_note("", routed_ip), "Remote Server");
+    }
+
+    #[test]
+    fn test_apply_profile_updates_knobs() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_profile(ScanProfile::Turbo);
+        assert_eq!(cfg.profile, ScanProfile::Turbo);
+        assert_eq!(cfg.concurrency, 256);
+        assert!(!cfg.resolve_hostname);
+
+        cfg.apply_profile(ScanProfile::Quiet);
+        assert_eq!(cfg.concurrency, 16);
+        assert_eq!(cfg.max_pps, 20);
     }
 }
